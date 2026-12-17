@@ -6,6 +6,16 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import zlib from "node:zlib";
+import {
+  SECRET_FILENAME_PATTERNS,
+  assertSafeCmdArgs,
+  detectSecretContent,
+  isSecretFilePath,
+  parseWindowsCmdShim,
+  resolveInsideDir,
+  sanitizeSlug,
+  validateDriveFolderPath,
+} from "./safe-path.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -45,20 +55,6 @@ const DEFAULT_IGNORE_EXTS = new Set([
   ".sqlite", ".db", ".db-wal", ".db-shm", ".woff", ".woff2", ".ttf", ".otf", ".eot",
   ".map", ".min.js", ".min.css",
 ]);
-
-const SECRET_FILENAME_PATTERNS = [
-  /^\.env($|\.|rc$)/i,
-  /^\.(npmrc|pypirc|netrc|git-credentials)$/i,
-  /^id_(rsa|ed25519|ecdsa)/i,
-  /\.pem$/i,
-  /\.key$/i,
-  /\.p12$/i,
-  /\.pfx$/i,
-  /\.(jks|keystore)$/i,
-  /credentials.*\.json$/i,
-  /(client_secret|service[-_]?account|refresh[-_]?token|oauth[-_]?token).*\.(json|ya?ml|txt)$/i,
-  /secrets?\.(json|ya?ml|toml|txt)$/i,
-];
 
 const LOCKFILES = new Set([
   "package-lock.json",
@@ -254,8 +250,9 @@ async function collectRepoFiles(
     : null;
   const extraMatchers = parseExtraIgnoreDirs(extraIgnoreDirs);
   const results = [];
-  const skipped = { ignoredDir: 0, secret: 0, lockfile: 0, binaryOrExt: 0, tooLarge: 0 };
+  const skipped = { ignoredDir: 0, secret: 0, secretContent: 0, lockfile: 0, binaryOrExt: 0, tooLarge: 0 };
   const skippedTooLarge = [];
+  const skippedSecretContent = [];
   const skippedIgnoredDirs = new Set();
   const sourceTreeIgnoredDirs = new Set();
   const trackedIgnoredDirs = new Set();
@@ -307,6 +304,14 @@ async function collectRepoFiles(
     const raw = await fsp.readFile(full);
     if (isLikelyBinary(raw)) {
       skipped.binaryOrExt++;
+      return;
+    }
+    const secretHit = detectSecretContent(raw.toString("utf8"));
+    if (secretHit.matched) {
+      skipped.secretContent++;
+      if (skippedSecretContent.length < MAX_SKIPPED_LIST_ENTRIES) {
+        skippedSecretContent.push({ path: rel, kind: secretHit.kind });
+      }
       return;
     }
     results.push({ rel, full, bytes: raw.length, raw, mtime: st.mtime });
@@ -364,6 +369,8 @@ async function collectRepoFiles(
     skippedFiles: {
       tooLarge: skippedTooLarge,
       tooLargeTruncated: skipped.tooLarge > skippedTooLarge.length,
+      secretContent: skippedSecretContent,
+      secretContentTruncated: skipped.secretContent > skippedSecretContent.length,
       ignoredDirs: [...skippedIgnoredDirs],
       ignoredDirsTruncated: skipped.ignoredDir > skippedIgnoredDirs.size,
       sourceTreeIgnoredDirs: [...sourceTreeIgnoredDirs],
@@ -398,7 +405,7 @@ export async function packRepository({
   if (!fs.existsSync(absRepo)) {
     throw new Error(`Repository path does not exist: ${absRepo}`);
   }
-  const slug = (projectName || path.basename(absRepo)).replace(/[<>:"/\\|?*\s]+/g, "-");
+  const slug = sanitizeSlug(projectName || path.basename(absRepo), "project");
   const absOut = path.resolve(outDir || path.join(os.homedir(), ".google-web-bridge", "packs", slug));
   await fsp.mkdir(absOut, { recursive: true });
 
@@ -428,7 +435,7 @@ export async function packRepository({
   const txtOmitted = [];
 
   if (format === "zip" || format === "both") {
-    zipPath = path.join(absOut, `${slug}.zip`);
+    zipPath = resolveInsideDir(absOut, `${slug}.zip`);
     const zipEntries = files.map((f) => ({ name: `${slug}/${f.rel}`, data: f.raw, mtime: f.mtime }));
     await fsp.writeFile(zipPath, buildZipBuffer(zipEntries));
   }
@@ -443,7 +450,7 @@ export async function packRepository({
 
     const flushShard = async () => {
       if (curChunks.length === 0) return;
-      const p = path.join(absOut, `${slug}-part-${shardIdx}.txt`);
+      const p = resolveInsideDir(absOut, `${slug}-part-${shardIdx}.txt`);
       await fsp.writeFile(p, curChunks.join(""), "utf8");
       txtShards.push({ path: p, bytes: curBytes });
       shardIdx++;
@@ -494,6 +501,12 @@ export async function packRepository({
     );
   }
 
+  if (skipped.secretContent > 0) {
+    const sample = skippedFiles.secretContent.slice(0, 8).map((f) => `${f.path} (${f.kind})`).join(", ");
+    warnings.push(
+      `${skipped.secretContent} file(s) matched high-confidence secret/key content patterns and were excluded: ${sample}${skipped.secretContent > 8 ? ", ..." : ""}.`
+    );
+  }
   if (skippedFiles.sourceTreeIgnoredDirs?.length > 0) {
     warnings.push(
       `Ignored directory inside source/test tree: ${skippedFiles.sourceTreeIgnoredDirs.slice(0, 8).join(", ")}. Prefix root-only ignores with "/" (e.g. "/data") so nested source folders are not dropped.`
@@ -555,20 +568,65 @@ function findGdriveCli() {
   }
   const shimsRoot = path.join(os.homedir(), ".gemini", "antigravity", "plugin_cli_shims");
   if (fs.existsSync(shimsRoot)) {
+    const cands = [];
     for (const dir of fs.readdirSync(shimsRoot)) {
       const cand = path.join(shimsRoot, dir, process.platform === "win32" ? "gdrive.CMD" : "gdrive");
-      if (fs.existsSync(cand)) return cand;
+      if (fs.existsSync(cand)) {
+        let mtimeMs = 0;
+        try {
+          mtimeMs = fs.statSync(cand).mtimeMs;
+        } catch {}
+        cands.push({ cand, mtimeMs });
+      }
     }
+    cands.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    if (cands.length > 0) return cands[0].cand;
   }
   return "gdrive";
 }
 
+export function resolveGdriveInvocation(bin, args, { platform = process.platform } = {}) {
+  const safeArgs = args.map((a) => String(a ?? ""));
+  assertSafeCmdArgs(bin, safeArgs, { viaCmd: false });
+  if (platform === "win32" && /\.(?:cmd|bat)$/i.test(bin)) {
+    let shimText = null;
+    try {
+      shimText = fs.readFileSync(bin, "utf8");
+    } catch {}
+    const parsed = shimText ? parseWindowsCmdShim(shimText) : null;
+    if (parsed && fs.existsSync(parsed.exe)) {
+      return {
+        command: parsed.exe,
+        args: [...parsed.prefixArgs, ...safeArgs],
+        env: { ...process.env, ...parsed.env },
+        viaCmd: false,
+      };
+    }
+    // Fail closed if any argument contains cmd.exe metacharacters rather than allowing injection
+    assertSafeCmdArgs(bin, safeArgs, { viaCmd: true });
+    return {
+      command: "cmd.exe",
+      args: ["/d", "/s", "/c", bin, ...safeArgs],
+      env: process.env,
+      viaCmd: true,
+    };
+  }
+  return {
+    command: bin,
+    args: safeArgs,
+    env: process.env,
+    viaCmd: false,
+  };
+}
+
 async function runGdrive(args) {
   const bin = findGdriveCli();
-  if (process.platform === "win32" && /\.cmd$/i.test(bin)) {
-    return execFileAsync("cmd.exe", ["/c", bin, ...args], { maxBuffer: 10 * 1024 * 1024, windowsHide: true });
-  }
-  return execFileAsync(bin, args, { maxBuffer: 10 * 1024 * 1024, windowsHide: true });
+  const inv = resolveGdriveInvocation(bin, args);
+  return execFileAsync(inv.command, inv.args, {
+    env: inv.env,
+    maxBuffer: 10 * 1024 * 1024,
+    windowsHide: true,
+  });
 }
 
 function parseGdriveFirstId(stdout) {
@@ -585,8 +643,25 @@ function parseGdriveFirstId(stdout) {
 export async function syncPackedFilesToGdrive(filePaths, folderPath) {
   const results = [];
   try {
+    const safeFolderPath = validateDriveFolderPath(folderPath);
+    const absFiles = [];
+    for (const rawFp of filePaths || []) {
+      const abs = path.resolve(String(rawFp || ""));
+      if (!fs.existsSync(abs)) {
+        const err = new Error(`File does not exist: ${abs}`);
+        err.code = "FILE_NOT_FOUND";
+        throw err;
+      }
+      if (isSecretFilePath(abs)) {
+        const err = new Error(`Refusing to upload sensitive/credential file to Google Drive: ${path.basename(abs)}`);
+        err.code = "SECRET_FILE_BLOCKED";
+        throw err;
+      }
+      absFiles.push(abs);
+    }
+
     // Ensure nested folders exist step by step (`ai-collab` -> `slug`) using Antigravity `gdrive` plugin CLI namespaces (`readonly` / `mutate`)
-    const parts = String(folderPath).split("/").filter(Boolean);
+    const parts = safeFolderPath.split("/").filter(Boolean);
     let parentId = null;
     for (const name of parts) {
       const searchArgs = ["readonly", "search", "--name-exact", name, "--type", "folder", "--json"];
@@ -602,7 +677,7 @@ export async function syncPackedFilesToGdrive(filePaths, folderPath) {
       parentId = foundId;
     }
 
-    for (const fp of filePaths) {
+    for (const fp of absFiles) {
       const base = path.basename(fp);
       let existingId = null;
       if (parentId) {
@@ -628,10 +703,11 @@ export async function syncPackedFilesToGdrive(filePaths, folderPath) {
         results.push({ file: base, action: "uploaded", fileId: parseGdriveFirstId(stdout), ok: true, output: stdout.trim().slice(0, 400) });
       }
     }
-    return { ok: true, folderPath, parentId, uploaded: results };
+    return { ok: true, folderPath: safeFolderPath, parentId, uploaded: results };
   } catch (err) {
     return {
       ok: false,
+      code: err?.code || undefined,
       folderPath,
       error: err?.stderr || err?.message || String(err),
       uploaded: results,

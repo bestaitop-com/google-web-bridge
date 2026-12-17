@@ -4,6 +4,7 @@ import path from "node:path";
 import { BridgeError, CdpClient } from "../lib/cdp.mjs";
 import { randomJitterMs, sleep, withBridgeLock } from "../lib/lock.mjs";
 import { runAudioMaster } from "../lib/media.mjs";
+import { resolveInsideDir, sanitizeFileStem } from "../lib/safe-path.mjs";
 import { getSession, recordSurfaceAction, upsertSession, waitForSurfacePacing } from "../lib/state.mjs";
 
 const FLOWMUSIC_HOME_URL = "https://www.flowmusic.app/";
@@ -251,7 +252,63 @@ async function downloadSongViaMenu(cdp, sessionId, outDir, format = "wav") {
   );
 }
 
+const FLOWMUSIC_CLIP_ALLOW_HOSTS = new Set(["media.flowmusic.app"]);
+const FLOWMUSIC_REDIRECT_ALLOW_HOSTS = new Set(["media.flowmusic.app", "storage.googleapis.com"]);
+
+export function validateFlowMusicClipUrl(rawUrl, { allowRedirectHosts = false } = {}) {
+  const s = String(rawUrl || "").trim();
+  if (!s || /[\x00-\x20\x7f\\]/.test(s)) {
+    throw new BridgeError("INVALID_CLIP_URL", "Invalid FlowMusic clip URL");
+  }
+  let parsed;
+  try {
+    parsed = new URL(s);
+  } catch {
+    throw new BridgeError("INVALID_CLIP_URL", `Malformed FlowMusic clip URL: ${s}`);
+  }
+  if (parsed.protocol !== "https:") {
+    throw new BridgeError("INVALID_CLIP_URL", `FlowMusic clip URL must use https:// (got ${parsed.protocol})`);
+  }
+  if (parsed.username || parsed.password || parsed.port) {
+    throw new BridgeError("INVALID_CLIP_URL", "FlowMusic clip URL must not contain userinfo or non-standard port");
+  }
+  const host = parsed.hostname.toLowerCase();
+  const allowedHosts = allowRedirectHosts ? FLOWMUSIC_REDIRECT_ALLOW_HOSTS : FLOWMUSIC_CLIP_ALLOW_HOSTS;
+  if (!allowedHosts.has(host)) {
+    throw new BridgeError("INVALID_CLIP_URL", `Disallowed FlowMusic clip host: ${host}`);
+  }
+  if (parsed.pathname.includes("..")) {
+    throw new BridgeError("INVALID_CLIP_URL", "FlowMusic clip URL contains path traversal");
+  }
+  if (!allowRedirectHosts && (!parsed.pathname.startsWith("/clips/") || !parsed.pathname.toLowerCase().endsWith(".m4a"))) {
+    throw new BridgeError("INVALID_CLIP_URL", `Unexpected FlowMusic clip path: ${parsed.pathname}`);
+  }
+  return parsed.href;
+}
+
+async function fetchValidatedFlowMusicClip(initialUrl, timeoutMs = 120000) {
+  let currentUrl = validateFlowMusicClipUrl(initialUrl, { allowRedirectHosts: false });
+  for (let hop = 0; hop <= 2; hop++) {
+    const resp = await fetch(currentUrl, {
+      redirect: "manual",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (resp.status >= 300 && resp.status < 400) {
+      const loc = resp.headers.get("location");
+      if (!loc || hop === 2) {
+        throw new BridgeError("FLOWMUSIC_CLIP_DOWNLOAD_FAILED", `Unexpected redirect while downloading clip (${resp.status})`);
+      }
+      const nextRaw = new URL(loc, currentUrl).href;
+      currentUrl = validateFlowMusicClipUrl(nextRaw, { allowRedirectHosts: true });
+      continue;
+    }
+    return { resp, finalUrl: currentUrl };
+  }
+  throw new BridgeError("FLOWMUSIC_CLIP_DOWNLOAD_FAILED", "Too many redirects downloading FlowMusic clip");
+}
+
 async function downloadClipM4aFallback(cdp, sessionId, outDir, filename) {
+  const safeStem = sanitizeFileStem(filename, "flowmusic_track", /\.m4a$/i);
   // Ensure player loads the clip URL into performance resource timeline
   await cdp.evalJs(
     sessionId,
@@ -270,26 +327,28 @@ async function downloadClipM4aFallback(cdp, sessionId, outDir, filename) {
     `(() => {
       const m = location.pathname.match(/\\/song\\/([0-9a-f-]{36})/i);
       const id = m ? m[1] : null;
+      const clipRe = /^https:\\/\\/media\\.flowmusic\\.app\\/clips\\/[A-Za-z0-9._\\/-]+\\.m4a(?:\\?[^#\\s]*)?$/i;
       const entries = performance.getEntriesByType('resource').map((r) => r.name);
-      const hit = entries.find((u) => /media\\.flowmusic\\.app\\/clips\\/.*\\.m4a/i.test(u) && (!id || u.includes(id)))
-        || entries.find((u) => /media\\.flowmusic\\.app\\/clips\\/.*\\.m4a/i.test(u));
+      const hit = entries.find((u) => clipRe.test(u) && (!id || u.includes(id)))
+        || entries.find((u) => clipRe.test(u));
       if (hit) return hit;
       return id ? ('https://media.flowmusic.app/clips/' + id + '.m4a') : null;
     })()`
   );
   if (!clipUrl) throw new BridgeError("FLOWMUSIC_CLIP_NOT_FOUND", "Could not locate clip .m4a URL");
 
-  await fsp.mkdir(outDir, { recursive: true });
-  const dest = path.join(outDir, `${filename || "flowmusic_track"}.m4a`);
-  // Use native Node fetch() instead of spawning curl.exe so zero Windows console window ever flashes
-  const resp = await fetch(clipUrl, { signal: AbortSignal.timeout(120000) });
+  const absOutDir = path.resolve(outDir);
+  await fsp.mkdir(absOutDir, { recursive: true });
+  const dest = resolveInsideDir(absOutDir, `${safeStem}.m4a`);
+  // Use native Node fetch() with strict https/host validation instead of spawning curl.exe
+  const { resp, finalUrl } = await fetchValidatedFlowMusicClip(clipUrl, 120000);
   if (!resp.ok) {
-    throw new BridgeError("FLOWMUSIC_CLIP_DOWNLOAD_FAILED", `Failed downloading clip (${resp.status}): ${clipUrl}`);
+    throw new BridgeError("FLOWMUSIC_CLIP_DOWNLOAD_FAILED", `Failed downloading clip (${resp.status}): ${finalUrl}`);
   }
   const raw = Buffer.from(await resp.arrayBuffer());
   await fsp.writeFile(dest, raw);
   const st = await fsp.stat(dest);
-  return { path: dest, filename: path.basename(dest), bytes: st.size, url: clipUrl, fallback: true };
+  return { path: dest, filename: path.basename(dest), bytes: st.size, url: finalUrl, fallback: true };
 }
 
 /**
@@ -302,6 +361,7 @@ export async function flowMusicDownloadExisting({
   format = "wav", // "wav" | "mp3" | "m4a" | "stems"
   triggerSplitStems = false,
 }) {
+  const safeCleanBase = filename ? sanitizeFileStem(filename, "flowmusic_track", /\.(wav|m4a|mp3|zip)$/i) : null;
   return withBridgeLock("chrome-bridge", { surface: "flowmusic", action: `download-${format}` }, async () => {
     const cdp = await CdpClient.acquire();
     try {
@@ -364,11 +424,10 @@ export async function flowMusicDownloadExisting({
         }
       }
 
-      // Optionally rename to caller's preferred filename
-      if (filename && dl?.path) {
+      // Optionally rename to caller's preferred filename (strictly confined inside absOutDir)
+      if (safeCleanBase && dl?.path) {
         const ext = path.extname(dl.path);
-        const cleanBase = filename.replace(/\.(wav|m4a|mp3|zip)$/i, "");
-        const desired = path.join(absOutDir, `${cleanBase}${ext}`);
+        const desired = resolveInsideDir(absOutDir, `${safeCleanBase}${ext}`);
         if (path.resolve(desired) !== path.resolve(dl.path)) {
           await fsp.rm(desired, { force: true }).catch(() => {});
           await fsp.rename(dl.path, desired);
@@ -406,6 +465,7 @@ export async function flowMusicGenerate({
   if (!prompt || !String(prompt).trim()) {
     throw new BridgeError("INVALID_ARGUMENT", "prompt (Sound description) is required");
   }
+  const safeBaseSlug = sanitizeFileStem(filename, `flowmusic_${Date.now()}`, /\.(wav|m4a|mp3)$/i);
   if (!dryRun) await waitForSurfacePacing("flowmusic", 8000);
   const cdp = await CdpClient.acquire();
   try {
@@ -672,7 +732,6 @@ export async function flowMusicGenerate({
     await sleep(3000);
 
     const absOutDir = path.resolve(outDir || path.join(os.homedir(), ".google-web-bridge", "outputs", "flowmusic"));
-    const baseSlug = (filename || `flowmusic_${Date.now()}`).replace(/\.(wav|m4a|mp3)$/i, "");
 
     let dl = null;
     let lastMenuErr = null;
@@ -686,7 +745,7 @@ export async function flowMusicGenerate({
     }
     if (dl) {
       const ext = path.extname(dl.path);
-      const desired = path.join(absOutDir, `${baseSlug}${ext}`);
+      const desired = resolveInsideDir(absOutDir, `${safeBaseSlug}${ext}`);
       if (path.resolve(desired) !== path.resolve(dl.path)) {
         await fsp.rm(desired, { force: true }).catch(() => {});
         await fsp.rename(dl.path, desired);
@@ -694,7 +753,7 @@ export async function flowMusicGenerate({
         dl.filename = path.basename(desired);
       }
     } else {
-      dl = await downloadClipM4aFallback(cdp, sessionId, absOutDir, baseSlug);
+      dl = await downloadClipM4aFallback(cdp, sessionId, absOutDir, safeBaseSlug);
       if (lastMenuErr) dl.menuError = lastMenuErr.message;
     }
 
@@ -703,7 +762,7 @@ export async function flowMusicGenerate({
     let masterOut = null;
     let masterResult = null;
     if (master && master.duration) {
-      masterOut = master.out || path.join(absOutDir, `${baseSlug}_master.wav`);
+      masterOut = master.out || resolveInsideDir(absOutDir, `${safeBaseSlug}_master.wav`);
       masterResult = await runAudioMaster({
         bgm: dl.path,
         vo: master.vo || null,

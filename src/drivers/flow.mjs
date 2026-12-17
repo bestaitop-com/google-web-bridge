@@ -4,6 +4,7 @@ import path from "node:path";
 import { BridgeError, CdpClient } from "../lib/cdp.mjs";
 import { randomJitterMs, sleep, withBridgeLock } from "../lib/lock.mjs";
 import { runStandeeCutout } from "../lib/media.mjs";
+import { resolveInsideDir, sanitizeFileStem } from "../lib/safe-path.mjs";
 import { getSession, recordSurfaceAction, upsertSession, waitForSurfacePacing } from "../lib/state.mjs";
 
 const FLOW_HOME = "https://flow.google.com/";
@@ -402,6 +403,7 @@ export async function flowGenerateImage({
   if (!prompt || !String(prompt).trim()) {
     throw new BridgeError("INVALID_ARGUMENT", "prompt is required");
   }
+  const baseSlug = sanitizeFileStem(filename, `flow_${Date.now()}`, /\.png$/i);
   await waitForSurfacePacing("flow", 6000);
   const cdp = await CdpClient.acquire();
   try {
@@ -476,19 +478,18 @@ export async function flowGenerateImage({
 
     const absOutDir = path.resolve(outDir || path.join(os.homedir(), ".google-web-bridge", "outputs", "flow"));
     await fsp.mkdir(absOutDir, { recursive: true });
-    const baseSlug = (filename || `flow_${Date.now()}`).replace(/\.png$/i, "");
 
     const downloaded = [];
     const wantTight = tightPreset !== undefined ? Boolean(tightPreset) : Boolean(forStandeeFactory);
     for (let i = 0; i < newImgs.length; i++) {
       const fullUrl = newImgs[i].src.replace(/=[^=]+$/, "=s0");
       const suffix = newImgs.length > 1 ? `_${i + 1}` : "";
-      const rawPath = path.join(absOutDir, `${baseSlug}${suffix}_raw.png`);
+      const rawPath = resolveInsideDir(absOutDir, `${baseSlug}${suffix}_raw.png`);
       const dl = await cdp.downloadSameOriginToFile(sessionId, fullUrl, rawPath);
       const item = { rawPath: dl.path, bytes: dl.bytes, mime: dl.mime, sourceUrl: fullUrl };
 
       if (cutout) {
-        const cutPath = path.join(absOutDir, `${baseSlug}${suffix}_cutout.png`);
+        const cutPath = resolveInsideDir(absOutDir, `${baseSlug}${suffix}_cutout.png`);
         const useTightPreset = wantTight && !(whiteBorder > 0);
         item.cutout = await runStandeeCutout({
           image: dl.path,
@@ -547,6 +548,7 @@ export async function flowGenerateVideo({
   if (!prompt || !String(prompt).trim()) {
     throw new BridgeError("INVALID_ARGUMENT", "prompt is required");
   }
+  const videoBaseSlug = sanitizeFileStem(filename, `flow_video_${Date.now()}`, /\.mp4$/i);
   if (!dryRun) await waitForSurfacePacing("flow", 15000);
   const cdp = await CdpClient.acquire();
   try {
@@ -637,12 +639,11 @@ export async function flowGenerateVideo({
 
     const absOutDir = path.resolve(outDir || path.join(os.homedir(), ".google-web-bridge", "outputs", "flow"));
     await fsp.mkdir(absOutDir, { recursive: true });
-    const baseSlug = (filename || `flow_video_${Date.now()}`).replace(/\.mp4$/i, "");
 
     const downloaded = [];
     for (let i = 0; i < newVideos.length; i++) {
       const suffix = newVideos.length > 1 ? `_${i + 1}` : "";
-      const mp4Path = path.join(absOutDir, `${baseSlug}${suffix}.mp4`);
+      const mp4Path = resolveInsideDir(absOutDir, `${videoBaseSlug}${suffix}.mp4`);
       const dl = await cdp.downloadSameOriginToFile(sessionId, newVideos[i].src, mp4Path, { timeoutMs: 180000 });
       downloaded.push({ path: dl.path, bytes: dl.bytes, durationSec: newVideos[i].dur });
     }
@@ -765,6 +766,7 @@ export async function flowRunQuickTool({
   if (!spec) {
     throw new BridgeError("INVALID_ARGUMENT", `Unknown Flow tool "${tool}". Valid: ${Object.keys(FLOW_QUICK_TOOLS).join(", ")}`);
   }
+  const quickSlug = sanitizeFileStem(filename, `flow_${tool}_${Date.now()}`, /\.(png|mp4)$/i);
   const effectiveDryRun = dryRun !== null && dryRun !== undefined ? Boolean(dryRun) : false;
   const effectiveMaxCredits = maxCredits !== null && maxCredits !== undefined ? Number(maxCredits) : spec.defaultCredits;
   const uploadList = [...(image ? [image] : []), ...(Array.isArray(refImages) ? refImages : [])].filter(Boolean);
@@ -908,12 +910,11 @@ export async function flowRunQuickTool({
     const absOutDir = path.resolve(outDir || path.join(os.homedir(), ".google-web-bridge", "outputs", "flow"));
     await fsp.mkdir(absOutDir, { recursive: true });
     const ext = spec.kind === "video" ? ".mp4" : ".png";
-    const slug = (filename || `flow_${tool}_${Date.now()}`).replace(/\.(png|mp4)$/i, "");
     const outputs = [];
     for (let i = 0; i < outputMedia.length; i++) {
       const rawUrl = spec.kind === "video" ? outputMedia[i].src : outputMedia[i].src.replace(/=[^=]+$/, "=s0");
       const suffix = outputMedia.length > 1 ? `_${i + 1}` : "";
-      const dl = await cdp.downloadSameOriginToFile(sessionId, rawUrl, path.join(absOutDir, `${slug}${suffix}${ext}`));
+      const dl = await cdp.downloadSameOriginToFile(sessionId, rawUrl, resolveInsideDir(absOutDir, `${quickSlug}${suffix}${ext}`));
       outputs.push({ path: dl.path, bytes: dl.bytes, mime: dl.mime, sourceUrl: rawUrl });
     }
 

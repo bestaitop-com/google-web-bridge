@@ -8,8 +8,20 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { applyChangesToRepo, extractZipBuffer } from "../src/lib/apply.mjs";
-import { FLOW_QUICK_TOOLS, flowExportAsset, flowRunQuickTool } from "../src/drivers/flow.mjs";
-import { buildProducerInstruction, flowMusicGenerate } from "../src/drivers/flowmusic.mjs";
+import { FLOW_QUICK_TOOLS, flowExportAsset, flowGenerateImage, flowGenerateVideo, flowRunQuickTool } from "../src/drivers/flow.mjs";
+import { buildProducerInstruction, flowMusicDownloadExisting, flowMusicGenerate, validateFlowMusicClipUrl } from "../src/drivers/flowmusic.mjs";
+import { uploadFilesToDriveWeb } from "../src/drivers/gdrive-web.mjs";
+import { resolveGdriveInvocation, syncPackedFilesToGdrive } from "../src/lib/pack.mjs";
+import {
+  assertSafeCmdArgs,
+  detectSecretContent,
+  isSecretFilePath,
+  parseWindowsCmdShim,
+  resolveInsideDir,
+  sanitizeFileStem,
+  sanitizeSlug,
+  validateDriveFolderPath,
+} from "../src/lib/safe-path.mjs";
 import {
   MODEL_PATTERNS,
   MODEL_TEST_ID_HINTS,
@@ -3563,4 +3575,171 @@ test("waitForPromptResult performs silent Page.reload to recover minimized-tab S
   assert.equal(res.status, "deep_research_plan_ready");
   assert.equal(res.responseChars, 2690);
   assert.ok(evalCount >= 5);
+});
+
+test("P0-1: sanitizeFileStem, resolveInsideDir, and Flow/FlowMusic reject path traversal filenames", async () => {
+  const outDir = path.join(os.tmpdir(), "gwb-safe-path-test");
+  assert.equal(sanitizeFileStem("hero_shot.png", "fallback", /\.png$/i), "hero_shot");
+  assert.equal(sanitizeFileStem("my track (v2).wav", "fallback", /\.wav$/i), "my track (v2)");
+  assert.equal(resolveInsideDir(outDir, "hero_shot_raw.png"), path.resolve(outDir, "hero_shot_raw.png"));
+
+  for (const bad of [
+    "../../../../etc/passwd",
+    "..\\..\\pwn",
+    "sub/escape",
+    "sub\\escape",
+    "C:evil",
+    "..",
+    ".",
+    "CON",
+    "nul.png",
+    "bad\x00name",
+  ]) {
+    assert.throws(() => sanitizeFileStem(bad, "fallback", /\.png$/i), { code: "INVALID_FILENAME" }, `expected throw for ${bad}`);
+    assert.throws(() => resolveInsideDir(outDir, bad), { code: "INVALID_FILENAME" }, `expected resolveInsideDir throw for ${bad}`);
+  }
+
+  // Flow & FlowMusic entrypoints fail fast before touching CDP or filesystem
+  await assert.rejects(
+    () => flowGenerateImage({ prompt: "test", filename: "../../../../escape", outDir }),
+    { code: "INVALID_FILENAME" }
+  );
+  await assert.rejects(
+    () => flowGenerateVideo({ prompt: "test", filename: "..\\..\\escape", outDir }),
+    { code: "INVALID_FILENAME" }
+  );
+  await assert.rejects(
+    () => flowRunQuickTool({ tool: "remove_background", filename: "../escape", outDir }),
+    { code: "INVALID_FILENAME" }
+  );
+  await assert.rejects(
+    () => flowMusicDownloadExisting({ filename: "../../../../escape", outDir }),
+    { code: "INVALID_FILENAME" }
+  );
+  await assert.rejects(
+    () => flowMusicGenerate({ prompt: "ambient", filename: "../../escape", outDir }),
+    { code: "INVALID_FILENAME" }
+  );
+});
+
+test("P0-2: Drive folder validation, slug sanitization, and Windows .cmd shim bypass prevent cmd.exe injection", async () => {
+  assert.equal(sanitizeSlug("p&calc^%OS%!(x)"), "p-calc-OS-x");
+  assert.equal(sanitizeSlug("my_repo.v2"), "my_repo.v2");
+  assert.equal(validateDriveFolderPath("ai-collab/my_proj-1.2"), "ai-collab/my_proj-1.2");
+
+  for (const badFolder of [
+    "ai-collab/p&calc",
+    "ai-collab/%COMSPEC%",
+    "ai-collab/a|b",
+    "ai-collab/a>b",
+    "ai-collab/a^b",
+    "ai-collab/(calc)",
+    "ai-collab/../escape",
+    "ai-collab/-flag",
+    "ai-collab\\sub",
+  ]) {
+    assert.throws(() => validateDriveFolderPath(badFolder), { code: "INVALID_ARGUMENT" }, `expected reject for ${badFolder}`);
+  }
+
+  // Standard 3-line Antigravity gdrive.cmd shim parses cleanly and avoids cmd.exe completely
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "gwb-shim-test-"));
+  try {
+    const fakeExe = path.join(tmp, "language_server.exe");
+    await fsp.writeFile(fakeExe, "stub", "utf8");
+    const shimContent = [
+      "@setlocal",
+      '@set "ANTIGRAVITY_PLUGIN_CLI_TOKEN=00000000-0000-0000-0000-000000000000"',
+      `@"${fakeExe}" plugin-cli gdrive %*`,
+    ].join("\r\n");
+    const parsed = parseWindowsCmdShim(shimContent);
+    assert.ok(parsed);
+    assert.equal(parsed.exe, fakeExe);
+    assert.deepEqual(parsed.prefixArgs, ["plugin-cli", "gdrive"]);
+    assert.equal(parsed.env.ANTIGRAVITY_PLUGIN_CLI_TOKEN, "00000000-0000-0000-0000-000000000000");
+
+    const shimPath = path.join(tmp, "gdrive.CMD");
+    await fsp.writeFile(shimPath, shimContent, "utf8");
+    const inv = resolveGdriveInvocation(shimPath, ["mutate", "mkdir", "demo_proj"], { platform: "win32" });
+    assert.equal(inv.viaCmd, false);
+    assert.equal(inv.command, fakeExe);
+    assert.deepEqual(inv.args, ["plugin-cli", "gdrive", "mutate", "mkdir", "demo_proj"]);
+
+    // Unparseable custom .cmd fails closed on cmd.exe metacharacters
+    const customCmd = path.join(tmp, "custom.cmd");
+    await fsp.writeFile(customCmd, "@echo custom\r\n", "utf8");
+    assert.throws(
+      () => resolveGdriveInvocation(customCmd, ["mutate", "mkdir", "p&calc"], { platform: "win32" }),
+      { code: "UNSAFE_COMMAND_ARG" }
+    );
+    assert.throws(
+      () => assertSafeCmdArgs("gdrive", ["bad\narg"], { viaCmd: false }),
+      { code: "UNSAFE_COMMAND_ARG" }
+    );
+  } finally {
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("P1-1: gdrive_upload blocks secret files and repo_pack excludes files containing live secret patterns", async () => {
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "gwb-secret-test-"));
+  const repoDir = path.join(tmp, "repo");
+  const outDir = path.join(tmp, "out");
+  try {
+    await fsp.mkdir(repoDir, { recursive: true });
+    const envFile = path.join(repoDir, ".env");
+    const leakedJs = path.join(repoDir, "leaked.js");
+    const cleanJs = path.join(repoDir, "clean.js");
+    const syntheticToken = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
+    await fsp.writeFile(envFile, "SECRET=1\n", "utf8");
+    await fsp.writeFile(leakedJs, `export const tok = "${syntheticToken}";\n`, "utf8");
+    await fsp.writeFile(cleanJs, `export const placeholder = "sk-your-placeholder-key-0000000000000000";\n`, "utf8");
+
+    assert.equal(isSecretFilePath(envFile), true);
+    assert.equal(isSecretFilePath(path.join(os.homedir(), ".google-web-bridge", "daemon.json")), true);
+    assert.equal(isSecretFilePath(path.join(os.homedir(), ".google-web-bridge", "packs", "demo", "demo.zip")), false);
+    assert.equal(detectSecretContent(`tok=${syntheticToken}`).matched, true);
+    assert.equal(detectSecretContent(`tok=sk-your-placeholder-key-0000000000000000`).matched, false);
+
+    // Both CLI and Web Drive uploaders refuse secret files immediately
+    const cliRes = await syncPackedFilesToGdrive([envFile], "ai-collab/test");
+    assert.equal(cliRes.ok, false);
+    assert.equal(cliRes.code, "SECRET_FILE_BLOCKED");
+    await assert.rejects(
+      () => uploadFilesToDriveWeb({ files: [envFile], folderPath: "ai-collab/test" }),
+      { code: "SECRET_FILE_BLOCKED" }
+    );
+
+    // repo_pack excludes both .env (filename) and leaked.js (content scan) while keeping clean.js
+    const packRes = await packRepository({ repoPath: repoDir, outDir, projectName: "demo", format: "zip" });
+    assert.equal(packRes.fileCount, 1);
+    assert.equal(packRes.skipped.secret, 1);
+    assert.equal(packRes.skipped.secretContent, 1);
+    assert.equal(packRes.skippedFiles.secretContent[0].path, "leaked.js");
+    assert.equal(packRes.skippedFiles.secretContent[0].kind, "github_token");
+  } finally {
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("P1-2: validateFlowMusicClipUrl anchors https and exact host to block SSRF", () => {
+  assert.equal(
+    validateFlowMusicClipUrl("https://media.flowmusic.app/clips/1234-abcd.m4a?sig=ok"),
+    "https://media.flowmusic.app/clips/1234-abcd.m4a?sig=ok"
+  );
+  assert.equal(
+    validateFlowMusicClipUrl("https://storage.googleapis.com/bucket/clip.m4a", { allowRedirectHosts: true }),
+    "https://storage.googleapis.com/bucket/clip.m4a"
+  );
+  for (const bad of [
+    "http://media.flowmusic.app/clips/1234.m4a",
+    "http://127.0.0.1:8080/media.flowmusic.app/clips/1234.m4a",
+    "https://evil.example/media.flowmusic.app/clips/1234.m4a",
+    "https://media.flowmusic.app:8443/clips/1234.m4a",
+    "https://user:pass@media.flowmusic.app/clips/1234.m4a",
+    "https://media.flowmusic.app/clips/../secret.m4a",
+    "https://media.flowmusic.app/other/1234.m4a",
+    "https://storage.googleapis.com/bucket/clip.m4a", // only allowed on redirect hop, not initial URL
+  ]) {
+    assert.throws(() => validateFlowMusicClipUrl(bad), { code: "INVALID_CLIP_URL" }, `expected reject for ${bad}`);
+  }
 });

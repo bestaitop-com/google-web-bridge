@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { BridgeError, CdpClient } from "../lib/cdp.mjs";
 import { BRIDGE_HOME, randomJitterMs, sleep, withBridgeLock } from "../lib/lock.mjs";
+import { isSecretFilePath } from "../lib/safe-path.mjs";
 import { recordSurfaceAction, waitForSurfacePacing } from "../lib/state.mjs";
 
 const DRIVE_MY_DRIVE = "https://drive.google.com/drive/my-drive";
@@ -250,6 +251,9 @@ export async function uploadFilesToDriveWeb({
   const absFiles = files.map((f) => {
     const abs = path.resolve(f);
     if (!fs.existsSync(abs)) throw new BridgeError("FILE_NOT_FOUND", `File does not exist: ${abs}`);
+    if (isSecretFilePath(abs)) {
+      throw new BridgeError("SECRET_FILE_BLOCKED", `Refusing to upload sensitive/credential file to Google Drive: ${path.basename(abs)}`);
+    }
     return abs;
   });
 

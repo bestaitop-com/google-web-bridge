@@ -22,9 +22,9 @@ import { deleteSession, getStatePaths, getSurfaceCooldown, listSessions, loadCon
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PKG_VERSION = (() => {
   try {
-    return JSON.parse(fs.readFileSync(path.resolve(SRC_DIR, "../package.json"), "utf8")).version || "1.2.1";
+    return JSON.parse(fs.readFileSync(path.resolve(SRC_DIR, "../package.json"), "utf8")).version || "1.2.2";
   } catch {
-    return "1.2.1";
+    return "1.2.2";
   }
 })();
 const MCP_STARTED_AT = new Date().toISOString();
@@ -247,6 +247,11 @@ registerSafe(
     }
     const cliRes = await syncPackedFilesToGdrive(files, folderPath);
     if (cliRes?.ok) return { ...cliRes, channel: "gdrive-cli" };
+    if (cliRes?.code === "SECRET_FILE_BLOCKED" || cliRes?.code === "INVALID_ARGUMENT") {
+      const err = new Error(cliRes.error || "Drive upload rejected");
+      err.code = cliRes.code;
+      throw err;
+    }
     const webRes = await uploadFilesToDriveWeb({ files, folderPath, folderUrl, timeoutMs });
     return { ...webRes, cliFallbackError: cliRes?.error || null };
   }
