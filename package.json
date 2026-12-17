@@ -1,0 +1,41 @@
+{
+  "name": "google-web-bridge",
+  "version": "1.2.1",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "Zero-new-profile local CLI & MCP bridge for Gemini Web (Chat/Task/Deep Research/Canvas), Gemini Notebook, Google Flow (Image/Video/Tools), and Google Flow Music (Lyria/WAV/Stems) over live Chromium DevToolsActivePort.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/bestaitop-com/google-web-bridge.git"
+  },
+  "homepage": "https://github.com/bestaitop-com/google-web-bridge#readme",
+  "bugs": {
+    "url": "https://github.com/bestaitop-com/google-web-bridge/issues"
+  },
+  "keywords": [
+    "mcp",
+    "gemini",
+    "notebooklm",
+    "google-flow",
+    "chrome-devtools",
+    "cdp",
+    "ai-agents"
+  ],
+  "main": "src/index.mjs",
+  "bin": {
+    "gwb": "src/cli.mjs"
+  },
+  "engines": {
+    "node": ">=22.4.0"
+  },
+  "scripts": {
+    "mcp": "node src/index.mjs",
+    "cli": "node src/cli.mjs",
+    "test": "node --test --test-timeout=30000 test/unit.test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.24.0"
+  }
+}

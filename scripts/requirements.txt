@@ -1,0 +1,6 @@
+# Optional Python dependencies for local media post-processing scripts.
+# - scripts/prep_standee_cutout.py: opencv-python-headless, numpy, Pillow
+# - scripts/master_flowmusic_bgm.py: numpy (also requires ffmpeg and ffprobe on PATH)
+opencv-python-headless>=4.8.0
+numpy>=1.24.0
+Pillow>=10.0.0
