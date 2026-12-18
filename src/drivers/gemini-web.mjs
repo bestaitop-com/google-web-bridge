@@ -9,6 +9,7 @@ import { BRIDGE_HOME, randomJitterMs, sleep, withBridgeLock } from "../lib/lock.
 import { sendDesktopNotification } from "../lib/notify.mjs";
 import {
   clearSurfaceCooldown,
+  deleteSession,
   getSession,
   getSurfaceCooldown,
   loadConfigSync,
@@ -1707,15 +1708,34 @@ async function attachFilesToGemini(cdp, sessionId, filePaths, { uploadTimeoutMs 
 }
 
 export async function submitPromptOnly(cdp, sessionId, prompt) {
-  const beforeCount = await cdp.evalJs(
+  const beforeCounts = await cdp.evalJs(
     sessionId,
-    `(${queryModelResponsesJsExpr()}).length`
+    `({
+      respCount: (${queryModelResponsesJsExpr()}).length,
+      userQueryCount: document.querySelectorAll('user-query, [data-test-id="user-query"]').length,
+    })`
   );
+  const beforeCount = Number(beforeCounts?.respCount ?? beforeCounts) || 0;
+  const beforeUserQueryCount =
+    beforeCounts && typeof beforeCounts === "object" && beforeCounts.userQueryCount !== undefined
+      ? Number(beforeCounts.userQueryCount) || 0
+      : null;
+
+  const findSendBtnJsExpr = `[...document.querySelectorAll('gem-icon-button.send-button button, button')].find((b) => {
+    const r = b.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    if (b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
+    if (typeof b.closest === 'function' && b.closest('bard-sidenav, mat-sidenav, [role="navigation"], conversations-list')) return false;
+    const aria = String(b.getAttribute('aria-label') || '').trim();
+    const cls = String(b.className || '');
+    if (/停止|Stop/i.test(aria) || /stop-button|stop-icon/i.test(cls)) return false;
+    if (b.querySelector?.('.stop-icon, mat-icon[fonticon="stop"]')) return false;
+    return /发送|Send|提交|Submit/i.test(aria) || /send-button/.test(cls) || Boolean(b.closest?.('gem-icon-button.send-button'));
+  })`;
 
   const sent = await cdp.evalJs(
     sessionId,
     `(async () => {
-      const vis = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
       const bd = document.querySelector('.cdk-overlay-backdrop');
       if (bd) {
         bd.click();
@@ -1744,24 +1764,15 @@ export async function submitPromptOnly(cdp, sessionId, prompt) {
         ed.replaceChildren(frag);
         ed.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
       }
-      // Wait up to 30s for Send button to become enabled (e.g. while an attached .zip/.txt finishes uploading),
-      // but fail fast (~2s) if a hard rate-limit banner is visible and Send button disappeared.
+      // Wait up to 30s for Send button to become enabled (e.g. while an attached .zip/.txt finishes uploading
+      // or right after Stop finishes tearing down), but fail fast (~2s) if a hard rate-limit banner is visible.
       let sendBtn = null;
       const waitStart = Date.now();
       const waitEnd = waitStart + 30000;
       let rateLimitBlocked = null;
       while (Date.now() < waitEnd) {
-        sendBtn =
-          document.querySelector('gem-icon-button.send-button button') ||
-          [...document.querySelectorAll('button')].find(
-            (b) =>
-              vis(b) &&
-              !b.disabled &&
-              b.getAttribute('aria-disabled') !== 'true' &&
-              (/发送|Send|提交|Submit/i.test(b.getAttribute('aria-label') || '') || /send-button/.test(b.className || ''))
-          );
-        if (sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true') break;
-        sendBtn = null;
+        sendBtn = ${findSendBtnJsExpr};
+        if (sendBtn) break;
         if (Date.now() - waitStart >= 1600) {
           const rl = ${findRateLimitBannerJsExpr()};
           if (rl) {
@@ -1789,27 +1800,58 @@ export async function submitPromptOnly(cdp, sessionId, prompt) {
   );
 
   if (sent?.rateLimited) {
-    return { beforeCount, sent, rateLimited: true, rateLimitBanner: sent.rateLimitBanner || null };
+    return { beforeCount, beforeUserQueryCount, sent, rateLimited: true, rateLimitBanner: sent.rateLimitBanner || null };
   }
   if (!sent?.ok) {
     throw new BridgeError("GEMINI_SEND_FAILED", sent?.reason || "Could not submit prompt to Gemini");
   }
 
-  // Verify submission cleared the editor (textContent is safe in background tabs); if not, retry trusted click + Enter
-  await sleep(400);
-  const stillInEditor = await cdp.evalJs(
-    sessionId,
-    `((document.querySelector('rich-textarea div.ql-editor, rich-textarea [contenteditable="true"]')?.textContent || '').trim().length > 0)`
-  );
-  if (stillInEditor) {
-    await cdp.clickElement(
-      sessionId,
-      `document.querySelector('gem-icon-button.send-button button') || [...document.querySelectorAll('button')].find((b) => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0 && !b.disabled && b.getAttribute('aria-disabled') !== 'true' && (/发送|Send|提交|Submit/i.test(b.getAttribute('aria-label') || '') || /send-button/.test(b.className || '')); })`
-    );
-    await sleep(600);
+  // Verify submission cleared the editor (textContent is safe in background tabs); if not, retry trusted click + trusted CDP Enter
+  await sleep(450);
+  const checkSubmitted = async () =>
+    cdp
+      .evalJs(
+        sessionId,
+        `(() => {
+          const edText = (document.querySelector('rich-textarea div.ql-editor, rich-textarea [contenteditable="true"]')?.textContent || '').trim();
+          const uq = document.querySelectorAll('user-query, [data-test-id="user-query"]').length;
+          const resps = (${queryModelResponsesJsExpr()}).length;
+          const stop = Boolean(${findStopButtonJsExpr()});
+          return { stillInEditor: edText.length > 0, uq, resps, stop };
+        })()`,
+        { timeoutMs: 5000 }
+      )
+      .catch(() => ({ stillInEditor: false, uq: beforeUserQueryCount ?? 0, resps: beforeCount, stop: false }));
+
+  let postState = await checkSubmitted();
+  const didSubmit = (st) =>
+    !st?.stillInEditor ||
+    Boolean(st?.stop) ||
+    (st?.resps || 0) > beforeCount ||
+    (beforeUserQueryCount !== null && (st?.uq || 0) > beforeUserQueryCount);
+
+  if (!didSubmit(postState)) {
+    if (typeof cdp.clickElement === "function") {
+      await cdp.clickElement(sessionId, findSendBtnJsExpr).catch(() => false);
+      await sleep(700);
+      postState = await checkSubmitted();
+    }
+  }
+  if (!didSubmit(postState) && typeof cdp.call === "function") {
+    // Trusted CDP Enter fallback when synthetic JS click & mouse click fail on minimized background tabs
+    await cdp
+      .evalJs(
+        sessionId,
+        `(() => { const ed = document.querySelector('rich-textarea div.ql-editor, rich-textarea [contenteditable="true"]'); ed?.focus(); return Boolean(ed); })()`,
+        { timeoutMs: 4000 }
+      )
+      .catch(() => false);
+    await cdp.call("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 }, sessionId).catch(() => {});
+    await cdp.call("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 }, sessionId).catch(() => {});
+    await sleep(700);
   }
 
-  return { beforeCount, sent };
+  return { beforeCount, beforeUserQueryCount, sent };
 }
 
 export async function waitForPromptResult(
@@ -1819,6 +1861,9 @@ export async function waitForPromptResult(
   {
     wait = true,
     isContinuing = false,
+    beforeUserQueryCount = null,
+    onUrlAssigned = null,
+    submitFailedAfterMs = 25000,
     timeoutMs = 240000,
     pollMs = 2500,
     autoApprove,
@@ -1830,23 +1875,25 @@ export async function waitForPromptResult(
   } = {}
 ) {
   const shouldAutoApprove = resolveAutoApprove(autoApprove);
+  const hasBeforeUq = beforeUserQueryCount !== null && beforeUserQueryCount !== undefined && Number.isFinite(Number(beforeUserQueryCount));
 
   if (!wait) {
     // For brand-new chats, wait specifically for Gemini to assign a permanent /app/<id> URL
-    // rather than short-circuiting the moment the Stop button appears (which happens ~0.5s before URL routing).
+    // rather than short-circuiting the moment the Stop button appears (~0.5s before URL routing).
+    // For continuing threads, NEVER short-circuit on existing /app/<id> URL — wait for an actual new turn or streaming state!
     const urlWaitExpr = isContinuing
       ? `(() => {
-          if (/\\/app\\/[A-Za-z0-9_-]+/.test(location.href)) return true;
           const resps = ${queryModelResponsesJsExpr()};
           if (resps.length > ${Number(beforeCount) || 0}) return true;
+          ${hasBeforeUq ? `const uq = document.querySelectorAll('user-query, [data-test-id="user-query"]').length; if (uq > ${Number(beforeUserQueryCount)}) return true;` : ""}
           return Boolean(${findStopButtonJsExpr()});
         })()`
       : `(/\\/app\\/[A-Za-z0-9_-]+/.test(location.href))`;
     await cdp
       .waitForCondition(sessionId, urlWaitExpr, {
-        timeoutMs: isContinuing ? 45000 : 25000,
+        timeoutMs: isContinuing ? 25000 : 25000,
         pollMs: 600,
-        label: "Gemini permanent /app/<id> URL assignment",
+        label: isContinuing ? "Gemini continuing turn start" : "Gemini permanent /app/<id> URL assignment",
       })
       .catch(async () => {
         await sleep(1500);
@@ -1868,15 +1915,28 @@ export async function waitForPromptResult(
       })()`
     );
     const url = post?.url || GEMINI_APP_URL;
-    if (!isContinuing && !GEMINI_THREAD_URL_RE.test(url) && !post?.isStreaming && (post?.respCount || 0) === 0 && (post?.userQueryCount || 0) === 0) {
+    const newChatSubmitFailed =
+      !isContinuing && !GEMINI_THREAD_URL_RE.test(url) && !post?.isStreaming && (post?.respCount || 0) === 0 && (post?.userQueryCount || 0) === 0;
+    const continuingSubmitFailed =
+      isContinuing &&
+      hasBeforeUq &&
+      !post?.isStreaming &&
+      (post?.respCount || 0) <= (Number(beforeCount) || 0) &&
+      (post?.userQueryCount || 0) <= Number(beforeUserQueryCount);
+    if (newChatSubmitFailed || continuingSubmitFailed) {
       return {
         status: "submit_failed",
         url,
         responseText: "",
-        responseCount: 0,
+        responseCount: post?.respCount || 0,
         autoApprovedCards: [],
-        note: "Prompt submission did not register on Gemini Web (URL stayed at /app with 0 messages and no active streaming). Retry submission.",
+        note: isContinuing
+          ? "Follow-up prompt submission did not register on Gemini Web (no new user turn, no new response, and no active streaming). Retry submission."
+          : "Prompt submission did not register on Gemini Web (URL stayed at /app with 0 messages and no active streaming). Retry submission.",
       };
+    }
+    if (typeof onUrlAssigned === "function" && GEMINI_THREAD_URL_RE.test(url)) {
+      await onUrlAssigned(url, post?.respCount ?? beforeCount).catch(() => {});
     }
     return {
       status: "submitted",
@@ -1888,7 +1948,8 @@ export async function waitForPromptResult(
     };
   }
 
-  const deadline = Date.now() + timeoutMs;
+  const waitStartMs = Date.now();
+  const deadline = waitStartMs + timeoutMs;
   let stableTicks = 0;
   let lastLen = -1;
   let lastText = "";
@@ -1899,6 +1960,9 @@ export async function waitForPromptResult(
   let lastSubagents = { count: 0, running: false, latestIsDispatch: false, rows: [], waitingBanner: null };
   let triedOpenCollapsedReport = false;
   let sawStreaming = false;
+  let sawAnyTurnActivity = false;
+  let triedSendRecovery = false;
+  let reportedThreadUrl = null;
   let idleRateLimitTicks = 0;
   let lastDomActivityAt = Date.now();
   let lastDomSig = null;
@@ -1915,6 +1979,8 @@ export async function waitForPromptResult(
         const stopBtn = ${findStopButtonJsExpr()};
         const rawCards = (${findConfirmationCardsJs()}).map(({ allowBtn, denyBtn, ...rest }) => rest);
         const resps = ${queryModelResponsesJsExpr()};
+        const uq = document.querySelectorAll('user-query, [data-test-id="user-query"]').length;
+        const editorHasText = (document.querySelector('rich-textarea div.ql-editor, rich-textarea [contenteditable="true"]')?.textContent || '').trim().length > 0;
         const latest = resps[resps.length - 1];
         const hasDeepResearchPlanConfirm = (${findDeepResearchPlanButtonJsFn()})(latest);
         const turnStatus = latest?.getAttribute?.('data-turn-status') || null;
@@ -1928,6 +1994,8 @@ export async function waitForPromptResult(
         return {
           url: location.href,
           respCount: resps.length,
+          userQueryCount: uq,
+          editorHasText,
           stopVisible: !!stopBtn,
           turnStatus,
           rateLimitBanner,
@@ -1942,6 +2010,11 @@ export async function waitForPromptResult(
         };
       })()`
     );
+
+    if (typeof onUrlAssigned === "function" && snap?.url && GEMINI_THREAD_URL_RE.test(snap.url) && snap.url !== reportedThreadUrl) {
+      reportedThreadUrl = snap.url;
+      await onUrlAssigned(snap.url, snap.respCount || 0).catch(() => {});
+    }
 
     if (snap?.subagents) {
       lastSubagents = snap.subagents;
@@ -2003,6 +2076,47 @@ export async function waitForPromptResult(
     const hasNewResp = (snap?.respCount || 0) > beforeCount;
     const isGenerating = Boolean(snap?.stopVisible || (snap?.turnStatus && snap.turnStatus !== "settled"));
     if (isGenerating) sawStreaming = true;
+    const uqIncreased = hasBeforeUq && (snap?.userQueryCount || 0) > Number(beforeUserQueryCount);
+    const newChatGotUrl = !isContinuing && GEMINI_THREAD_URL_RE.test(snap?.url || "");
+    if (isGenerating || hasNewResp || uqIncreased || newChatGotUrl || snap?.hasDeepResearchPlanConfirm || (snap?.rawCards?.length || 0) > 0) {
+      sawAnyTurnActivity = true;
+    }
+
+    // Fast-fail (with one trusted recovery click if text is still in editor) when a prompt silently fails to submit
+    // during wait=true, instead of burning 180s-360s polling a blank /app page.
+    const elapsedWaitMs = Date.now() - waitStartMs;
+    if (
+      submitFailedAfterMs > 0 &&
+      !sawAnyTurnActivity &&
+      !snap?.rateLimitBanner &&
+      !snap?.pageErrorBanner &&
+      elapsedWaitMs >= Math.min(12000, Math.floor(submitFailedAfterMs * 0.55))
+    ) {
+      if (!triedSendRecovery && snap?.editorHasText && typeof cdp.clickElement === "function") {
+        triedSendRecovery = true;
+        await cdp
+          .clickElement(
+            sessionId,
+            `[...document.querySelectorAll('gem-icon-button.send-button button, button')].find((b) => { const r = b.getBoundingClientRect(); if (r.width <= 0 || r.height <= 0 || b.disabled || b.getAttribute('aria-disabled') === 'true') return false; const a = b.getAttribute('aria-label') || ''; const c = String(b.className || ''); if (/停止|Stop/i.test(a) || /stop-button|stop-icon/i.test(c)) return false; return /发送|Send|提交|Submit/i.test(a) || /send-button/.test(c) || Boolean(b.closest?.('gem-icon-button.send-button')); })`
+          )
+          .catch(() => false);
+        continue;
+      }
+      if (elapsedWaitMs >= submitFailedAfterMs) {
+        return {
+          status: "submit_failed",
+          url: snap?.url || GEMINI_APP_URL,
+          responseCount: snap?.respCount || 0,
+          responseChars: 0,
+          responseText: "",
+          subagents: lastSubagents,
+          autoApprovedCards,
+          note: isContinuing
+            ? `Follow-up prompt submission did not register within ${Math.round(elapsedWaitMs / 1000)}s (no new user turn or streaming detected). Retry submission.`
+            : `Prompt submission did not register within ${Math.round(elapsedWaitMs / 1000)}s (URL stayed at /app with 0 messages and no active streaming). Retry submission.`,
+        };
+      }
+    }
 
     const domSig = `${snap?.respCount || 0}|${snap?.mcLen || 0}|${snap?.hasDeepResearchPlanConfirm ? 1 : 0}|${snap?.rawCards?.length || 0}|${lastSubagents.running ? 1 : 0}|${snap?.turnStatus || ""}`;
     if (lastDomSig === null || domSig !== lastDomSig) {
@@ -2434,6 +2548,7 @@ export async function runGeminiWeb({
   let toolRes = null;
   let uploadRes = null;
   let beforeCount = 0;
+  let beforeUserQueryCount = null;
 
   try {
     let preSubmitRateLimit = null;
@@ -2530,6 +2645,7 @@ export async function runGeminiWeb({
         await sleep(randomJitterMs(400, 1000));
         const sub = await submitPromptOnly(cdp, sessionId, prompt);
         beforeCount = sub.beforeCount;
+        beforeUserQueryCount = sub.beforeUserQueryCount ?? null;
         if (sub.rateLimited) {
           preSubmitRateLimit = {
             banner: sub.rateLimitBanner || "Gemini Web rate limit reached",
@@ -2595,17 +2711,56 @@ export async function runGeminiWeb({
       };
     }
 
+    const promptHash = crypto.createHash("sha256").update(prompt).digest("hex").slice(0, 16);
+    const initialMinResponses = (Number(beforeCount) || 0) + 1;
+    // Persist sessionKey immediately after submit (and again as soon as /app/<id> is assigned)
+    // so an external MCP timeout or client cancel NEVER leaves sessionKey missing from sessions.json.
+    if (sessionKey && !temporary) {
+      await upsertSession(sessionKey, {
+        surface: "gemini-web",
+        url: targetUrl,
+        urlPending: !GEMINI_THREAD_URL_RE.test(targetUrl),
+        targetId,
+        mode,
+        model: effectiveModel,
+        thinking: mode === "task" ? null : thinking,
+        tool,
+        lastRespCount: Number(beforeCount) || 0,
+        expectedMinResponses: initialMinResponses,
+        lastPromptHash: promptHash,
+        lastPromptPreview: prompt.slice(0, 160),
+        updatedBy: agent,
+      }).catch(() => {});
+    }
+
+    const onUrlAssigned =
+      sessionKey && !temporary
+        ? async (assignedUrl, respCount) => {
+            await upsertSession(sessionKey, {
+              surface: "gemini-web",
+              url: assignedUrl,
+              urlPending: false,
+              targetId,
+              lastRespCount: Math.max(Number(beforeCount) || 0, Number(respCount) || 0),
+              expectedMinResponses: initialMinResponses,
+              updatedBy: agent,
+            });
+          }
+        : null;
+
     const shouldAutoConfirmDr = Boolean(autoConfirmDeepResearch && tool === "deep_research" && !temporary);
     let runRes = await waitForPromptResult(cdp, sessionId, beforeCount, {
       wait: temporary ? true : shouldAutoConfirmDr ? true : wait,
       isContinuing,
+      beforeUserQueryCount,
+      onUrlAssigned,
       timeoutMs: shouldAutoConfirmDr && !wait ? Math.min(timeoutMs, 240000) : timeoutMs,
       autoApprove,
       sessionKey: temporary ? null : sessionKey,
     });
 
     let autoConfirmedDeepResearch = false;
-    let effectiveMinResponses = (Number(beforeCount) || 0) + 1;
+    let effectiveMinResponses = initialMinResponses;
 
     if (shouldAutoConfirmDr && runRes.status === "deep_research_plan_ready") {
       const clicked = await withBridgeLock("chrome-bridge", { surface: "gemini-web", action: "confirm-deep-research" }, async () =>
@@ -2615,6 +2770,16 @@ export async function runGeminiWeb({
         autoConfirmedDeepResearch = true;
         const drBeforeCount = Number(clicked.beforeRespCount) || Number(runRes.responseCount) || effectiveMinResponses;
         effectiveMinResponses = Math.max(2, drBeforeCount + 1);
+        if (sessionKey && !temporary) {
+          await upsertSession(sessionKey, {
+            surface: "gemini-web",
+            url: clicked.url || runRes.url || targetUrl,
+            urlPending: !GEMINI_THREAD_URL_RE.test(clicked.url || runRes.url || targetUrl),
+            lastRespCount: drBeforeCount,
+            expectedMinResponses: effectiveMinResponses,
+            updatedBy: agent,
+          }).catch(() => {});
+        }
         if (!wait) {
           runRes = {
             ...runRes,
@@ -2645,10 +2810,12 @@ export async function runGeminiWeb({
         : rawFinalUrl;
     const urlPending = !GEMINI_THREAD_URL_RE.test(finalUrl);
     const minResponses = effectiveMinResponses;
-    const promptHash = crypto.createHash("sha256").update(prompt).digest("hex").slice(0, 16);
     const shouldSaveSession = Boolean(
       sessionKey && !temporary && runRes.status !== "submit_failed" && runRes.status !== "rate_limited"
     );
+    if (!shouldSaveSession && sessionKey && !temporary && !existingSession) {
+      await deleteSession(sessionKey).catch(() => {});
+    }
     const savedSession = shouldSaveSession
       ? await upsertSession(sessionKey, {
             surface: "gemini-web",
@@ -3163,7 +3330,15 @@ export async function stopGeminiGeneration({ sessionKey = null, conversationUrl 
         { timeoutMs: 10000 }
       );
       if (clickRes?.stopped) {
-        await sleep(600);
+        // Wait for the Stop button to finish tearing down so an immediate follow-up `gwb gemini` hits a clean composer
+        await cdp
+          .waitForCondition(
+            sessionId,
+            `!Boolean(${findStopButtonJsExpr({ includeResearchCardStop: true })})`,
+            { timeoutMs: 8000, pollMs: 300, label: "Gemini Stop button teardown" }
+          )
+          .catch(() => {});
+        await sleep(500);
       }
       return { ok: true, ...clickRes };
     });
@@ -3872,16 +4047,22 @@ export async function waitForGeminiSession({
         snap.isDeepResearchActive || isDeepResearchActiveText(respText) || isDeepResearchActiveText(snap.activitySnippet || "")
       );
       const silentElapsedSinceReload = now - Math.max(lastActivityAt, lastEarlyReloadAt || 0);
+      const effectiveEarlyReloadLimit =
+        drActive && (stallReloadMs === undefined || stallReloadMs === null)
+          ? Math.max(earlyReloadLimit, 600000)
+          : earlyReloadLimit;
+      const effectiveMaxEarlyReloads = drActive ? Math.max(maxStallReloads, 3) : maxStallReloads;
 
       // Non-destructive early SSE refresh: recover background-tab DOM freezes (e.g. chars=0 while cloud finished)
-      // in ~4 minutes without arming destructive auto-Stop.
+      // in ~4 minutes for Chat/Task (or ~10 minutes, capped at 3x, for active Deep Research) without arming auto-Stop.
       const shouldEarlyReload =
-        earlyReloadLimit > 0 &&
+        effectiveEarlyReloadLimit > 0 &&
         stallReloadedAt === null &&
         typeof reloadFn === "function" &&
         isGenerating &&
-        silentElapsedSinceReload >= earlyReloadLimit &&
-        (drActive || (stallReloadAttempts < maxStallReloads && (stallLimit <= 0 || now - lastActivityAt < stallLimit)));
+        silentElapsedSinceReload >= effectiveEarlyReloadLimit &&
+        stallReloadAttempts < effectiveMaxEarlyReloads &&
+        (drActive || stallLimit <= 0 || now - lastActivityAt < stallLimit);
 
       if (shouldEarlyReload) {
         const reloadRes = await reloadFn({
@@ -3898,7 +4079,7 @@ export async function waitForGeminiSession({
               elapsedSec: Math.round((nowFn() - startMs) / 1000),
               state: "reloading_stalled_tab",
               attempt: stallReloadAttempts,
-              maxAttempts: drActive ? Math.max(stallReloadAttempts, maxStallReloads) : maxStallReloads,
+              maxAttempts: effectiveMaxEarlyReloads,
             });
           }
           await sleepAbortable(minInterval, signal, sleepFn);

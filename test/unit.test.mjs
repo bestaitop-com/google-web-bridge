@@ -3743,3 +3743,141 @@ test("P1-2: validateFlowMusicClipUrl anchors https and exact host to block SSRF"
     assert.throws(() => validateFlowMusicClipUrl(bad), { code: "INVALID_CLIP_URL" }, `expected reject for ${bad}`);
   }
 });
+
+test("v1.2.3 field fixes: continuing submit_failed, wait=true fast submit_failed + onUrlAssigned, and capped calm DR reloads", async () => {
+  // 1) Continuing thread (wait=false) must NOT falsely report submitted when respCount/userQueryCount stay flat and not streaming
+  const fakeContCdp = {
+    async waitForCondition() {
+      throw new Error("WAIT_TIMEOUT");
+    },
+    async evalJs() {
+      return { url: "https://gemini.google.com/app/existing123", respCount: 5, userQueryCount: 5, isStreaming: false };
+    },
+  };
+  const contSf = await waitForPromptResult(fakeContCdp, "sid-cont-sf", 5, {
+    wait: false,
+    isContinuing: true,
+    beforeUserQueryCount: 5,
+  });
+  assert.equal(contSf.status, "submit_failed");
+
+  // 2) wait=true on blank /app attempts one trusted send-button click recovery, then fails fast with submit_failed instead of hanging full timeout
+  let recoveryClicks = 0;
+  const fakeBlankCdp = {
+    async assertNoRecaptchaOrBlock() {},
+    async clickElement() {
+      recoveryClicks++;
+      return true;
+    },
+    async evalJs() {
+      return {
+        url: "https://gemini.google.com/app",
+        respCount: 0,
+        userQueryCount: 0,
+        editorHasText: true,
+        stopVisible: false,
+        turnStatus: null,
+        rateLimitBanner: null,
+        pageErrorBanner: null,
+        rawCards: [],
+        subagents: { count: 0, running: false, latestIsDispatch: false, rows: [], waitingBanner: null },
+        generatedFiles: [],
+        hasDeepResearchPlanConfirm: false,
+        hasCollapsedReportCard: false,
+        mcLen: 0,
+        mc: "",
+      };
+    },
+  };
+  const blankRes = await waitForPromptResult(fakeBlankCdp, "sid-blank", 0, {
+    wait: true,
+    isContinuing: false,
+    beforeUserQueryCount: 0,
+    pollMs: 10,
+    timeoutMs: 3000,
+    submitFailedAfterMs: 45,
+  });
+  assert.equal(blankRes.status, "submit_failed");
+  assert.equal(recoveryClicks, 1);
+
+  // 3) wait=true calls onUrlAssigned immediately when permanent /app/<id> URL appears (even if wait times out later)
+  const assignedUrls = [];
+  const fakeEarlyUrlCdp = {
+    async assertNoRecaptchaOrBlock() {},
+    async evalJs() {
+      return {
+        url: "https://gemini.google.com/app/persisted999",
+        respCount: 1,
+        userQueryCount: 1,
+        editorHasText: false,
+        stopVisible: true,
+        turnStatus: "streaming",
+        rateLimitBanner: null,
+        pageErrorBanner: null,
+        rawCards: [],
+        subagents: { count: 0, running: false, latestIsDispatch: false, rows: [], waitingBanner: null },
+        generatedFiles: [],
+        hasDeepResearchPlanConfirm: false,
+        hasCollapsedReportCard: false,
+        mcLen: 12,
+        mc: "thinking...",
+      };
+    },
+  };
+  const earlyUrlRes = await waitForPromptResult(fakeEarlyUrlCdp, "sid-early-url", 0, {
+    wait: true,
+    isContinuing: false,
+    beforeUserQueryCount: 0,
+    pollMs: 10,
+    timeoutMs: 60,
+    onUrlAssigned: async (u) => {
+      assignedUrls.push(u);
+    },
+  });
+  assert.equal(earlyUrlRes.status, "timeout");
+  assert.deepEqual(assignedUrls, ["https://gemini.google.com/app/persisted999"]);
+
+  // 4) Default Deep Research wait uses calmer 10-min early reload cadence and caps retries at 3/3 (no unbounded 4/4, 5/5)
+  let drClock = 0;
+  let drReloads = 0;
+  const drEvents = [];
+  const drTimeoutRes = await waitForGeminiSession({
+    sessionKey: "dr-calm-cap",
+    pollMs: 15000,
+    maxPollMs: 60000,
+    timeoutMs: 3600000, // 60 min
+    stallTimeoutMs: 900000,
+    onProgress: (ev) => {
+      if (ev.state === "reloading_stalled_tab") drEvents.push(ev);
+    },
+    deps: {
+      nowFn: () => drClock,
+      sleepFn: async (ms) => {
+        drClock += ms;
+      },
+      pollFn: async () => ({
+        ok: true,
+        url: "https://gemini.google.com/app/dr-calm",
+        respCount: 2,
+        isStreaming: true,
+        isDeepResearchActive: true,
+        activityHash: "dr-static",
+        responseChars: 60,
+        responseText: "我这就开始。研究完成后，我会告诉你。\n正在生成您的报告...",
+        confirmationCards: [],
+      }),
+      reloadFn: async () => {
+        drReloads++;
+        return { ok: true, reloaded: true };
+      },
+    },
+  });
+  assert.equal(drTimeoutRes.status, "timeout");
+  assert.equal(drReloads, 3);
+  assert.equal(drEvents.length, 3);
+  assert.deepEqual(
+    drEvents.map((e) => `${e.attempt}/${e.maxAttempts}`),
+    ["1/3", "2/3", "3/3"]
+  );
+  assert.ok(drEvents[0].elapsedSec >= 600, `expected first DR reload >= 600s, got ${drEvents[0].elapsedSec}s`);
+});

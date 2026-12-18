@@ -17,7 +17,14 @@ import {
   mightNeedScreenBoundsCheck,
 } from "./win-ghost.mjs";
 
-const DAEMON_VERSION = "1.2.1";
+const DAEMON_VERSION = (() => {
+  try {
+    const pkgPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../package.json");
+    return JSON.parse(fs.readFileSync(pkgPath, "utf8")).version || "1.2.3";
+  } catch {
+    return "1.2.3";
+  }
+})();
 const MAX_LINE_BUFFER_CHARS = 256 * 1024 * 1024; // allows large lossless WAV/PNG base64 payloads
 const WS_URL_CHECK_THROTTLE_MS = 2000;
 const RESCUED_WINDOW_NORMAL_BOUNDS = { left: 80, top: 60, width: 1360, height: 880, windowState: "normal" };

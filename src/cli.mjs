@@ -379,6 +379,7 @@ async function main() {
             if (ev.autoApproved) parts.push(`approved=${ev.autoApproved}`);
             if (ev.settledCount !== undefined && ev.totalCount !== undefined) parts.push(`(${ev.settledCount}/${ev.totalCount})`);
             if (ev.attempt) parts.push(`retry=${ev.attempt}/${ev.maxAttempts || 5}`);
+            if (ev.error) parts.push(`err=${JSON.stringify(String(ev.error).slice(0, 100))}`);
             process.stderr.write(parts.join(" ") + "\n");
           };
       const sharedWaitOpts = {

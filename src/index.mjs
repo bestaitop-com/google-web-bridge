@@ -299,10 +299,32 @@ const NOTEBOOK_MODELS = ["auto", "fast", "thinking", "pro", "hydrogen", "neon", 
 const geminiModelEnum = () => z.enum(GEMINI_MODELS);
 const notebookModelEnum = () => z.enum(NOTEBOOK_MODELS);
 
+const DEFAULT_MCP_MAX_SYNC_WAIT_MS = 145000;
+
+function resolveMcpMaxSyncWaitMs() {
+  const raw = Number(process.env.GWB_MCP_MAX_SYNC_WAIT_MS);
+  if (Number.isFinite(raw) && raw >= 15000) return raw;
+  return DEFAULT_MCP_MAX_SYNC_WAIT_MS;
+}
+
+function capMcpWaitArgs(args, { forceCap = false } = {}) {
+  const maxSyncMs = resolveMcpMaxSyncWaitMs();
+  const wantsSyncWait = forceCap || args.wait !== false;
+  if (!wantsSyncWait) return { effectiveArgs: args, capped: false, maxSyncMs };
+  const requested = Number(args.timeoutMs) || 240000;
+  if (requested <= maxSyncMs) return { effectiveArgs: args, capped: false, maxSyncMs };
+  return {
+    effectiveArgs: { ...args, timeoutMs: maxSyncMs },
+    capped: true,
+    requestedTimeoutMs: requested,
+    maxSyncMs,
+  };
+}
+
 // 3. Gemini Web (Chat / Task / Deep Research / Canvas)
 registerSafe(
   "gemini_web_run",
-  "Send a prompt to Gemini Web using the already-logged-in main Chrome (zero new profile). Supports Chat (/app) with thinking level (low/medium/high), Task mode (remote Linux sandbox), Deep Research (set autoConfirmDeepResearch=true + wait=false to auto-click 'Start research' and get waitCommand in one call), Canvas, direct CDP file uploads (.zip/.txt), and cross-agent sessionKey handoff. For long-running Task/Deep Research jobs (>2 min), pass wait=false and launch `gwb gemini-wait --session <key>` (or `--sessions k1,k2 --wait-mode all|any` for batches) in a background shell command instead of looping schedule/timer polls.",
+  "Send a prompt to Gemini Web using the already-logged-in main Chrome (zero new profile). Supports Chat (/app) with thinking level (low/medium/high), Task mode (remote Linux sandbox), Deep Research (set autoConfirmDeepResearch=true + wait=false to auto-click 'Start research' and get waitCommand in one call), Canvas, direct CDP file uploads (.zip/.txt), and cross-agent sessionKey handoff. For long-running Task, Deep Research, Carbon/Pro High, or large-attachment jobs (>2 min), pass wait=false and launch `gwb gemini-wait --session <key>` (or `--sessions k1,k2 --wait-mode all|any` for batches) in a background shell command instead of looping schedule/timer polls.",
   {
     prompt: z.string().min(1),
     sessionKey: z.string().optional(),
@@ -325,7 +347,21 @@ registerSafe(
     keepTabOpen: z.boolean().default(true),
     agent: z.string().default("mcp"),
   },
-  async (args) => runGeminiWeb(args)
+  async (args) => {
+    const cap = capMcpWaitArgs(args, {
+      forceCap: Boolean(args.autoConfirmDeepResearch && args.tool === "deep_research" && !args.temporary),
+    });
+    const res = await runGeminiWeb(cap.effectiveArgs);
+    if (cap.capped && res && res.status === "timeout") {
+      return {
+        ...res,
+        handedOffBeforeMcpTimeout: true,
+        mcpSyncWaitCapMs: cap.maxSyncMs,
+        note: `Returned cleanly before MCP 180s RPC timeout (capped sync wait at ${Math.round(cap.maxSyncMs / 1000)}s); session is saved and still running on Gemini Web. ${res.note || ""}`.trim(),
+      };
+    }
+    return res;
+  }
 );
 
 registerSafe(
@@ -366,7 +402,7 @@ registerSafe(
     wait: z.boolean().default(false),
     timeoutMs: z.number().int().min(5000).max(600000).default(240000),
   },
-  async (args) => confirmGeminiTaskCard(args)
+  async (args) => confirmGeminiTaskCard(capMcpWaitArgs(args).effectiveArgs)
 );
 
 registerSafe(
@@ -378,7 +414,7 @@ registerSafe(
     wait: z.boolean().default(true),
     timeoutMs: z.number().int().min(10000).max(600000).default(420000),
   },
-  async (args) => confirmDeepResearchPlan(args)
+  async (args) => confirmDeepResearchPlan(capMcpWaitArgs(args).effectiveArgs)
 );
 
 registerSafe(
@@ -457,7 +493,7 @@ registerSafe(
     timeoutMs: z.number().int().min(5000).max(600000).default(240000),
     agent: z.string().default("mcp"),
   },
-  async (args) => askNotebook(args)
+  async (args) => askNotebook(capMcpWaitArgs(args).effectiveArgs)
 );
 
 registerSafe(
