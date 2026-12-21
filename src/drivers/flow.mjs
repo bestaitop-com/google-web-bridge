@@ -388,29 +388,149 @@ async function configureFlowSettings(cdp, sessionId, opts) {
   return res;
 }
 
-async function attachFlowRefImages(cdp, sessionId, refImages) {
-  if (!refImages || refImages.length === 0) return null;
-  await cdp.evalJs(
+async function trustedClickByExpr(cdp, sessionId, finderExpr) {
+  const pos = await cdp.evalJs(
     sessionId,
-    `(async () => {
-      if (!document.querySelector('input[type="file"]')) {
-        const addBtn = document.querySelector('button[aria-label="在提示框中添加素材"], button[aria-label="添加媒体菜单"], button[aria-label="上传"], button[aria-label*="Add media" i], button[aria-label*="Upload" i]');
-        addBtn?.click();
-        await new Promise((r) => setTimeout(r, 450));
-      }
+    `(() => {
+      const el = ${finderExpr};
+      if (!el) return null;
+      el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return null;
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
     })()`
   );
-  const hasVideo = refImages.some((f) => /\.(mp4|mov|webm|mkv)$/i.test(String(f)));
-  const up = await cdp.uploadFiles(
-    sessionId,
-    refImages,
-    hasVideo
-      ? ['input[type="file"][accept*="video"]', 'input[type="file"]']
-      : ['input[type="file"][accept*="image"]', 'input[type="file"]']
-  );
-  await cdp.evalJs(sessionId, `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
-  await sleep(1500);
-  return up;
+  if (!pos) return false;
+  await cdp.call("Input.dispatchMouseEvent", { type: "mouseMoved", x: pos.x, y: pos.y }, sessionId).catch(() => {});
+  await cdp.call("Input.dispatchMouseEvent", { type: "mousePressed", x: pos.x, y: pos.y, button: "left", clickCount: 1 }, sessionId);
+  await cdp.call("Input.dispatchMouseEvent", { type: "mouseReleased", x: pos.x, y: pos.y, button: "left", clickCount: 1 }, sessionId);
+  return true;
+}
+
+async function attachFlowRefImages(cdp, sessionId, refImages) {
+  if (!refImages || refImages.length === 0) return null;
+  const absFiles = refImages.map((f) => path.resolve(String(f)));
+  const hasVideo = absFiles.some((f) => /\.(mp4|mov|webm|mkv)$/i.test(f));
+  const selectors = hasVideo
+    ? ['input[type="file"][accept*="video"]', 'input[type="file"]']
+    : ['input[type="file"][accept*="image"]', 'input[type="file"]'];
+
+  // Fast path if an <input type="file"> is already mounted in the DOM (legacy UI)
+  const existingInputs = await cdp.evalJs(sessionId, `document.querySelectorAll('input[type="file"]').length`).catch(() => 0);
+  if (existingInputs > 0) {
+    const up = await cdp.uploadFiles(sessionId, absFiles, selectors);
+    await cdp.evalJs(sessionId, `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+    await sleep(1500);
+    return up;
+  }
+
+  // Dec 2026 Flow UI mounts <input type="file"> dynamically only when clicking
+  // "添加图片" (Quick Flow modal) or "在提示框中添加素材" -> "上传媒体" (Project box).
+  await cdp.call("Page.enable", {}, sessionId).catch(() => {});
+  await cdp.call("Page.setInterceptFileChooserDialog", { enabled: true }, sessionId);
+  let chooserEvent = null;
+  const unsub = cdp.on("Page.fileChooserOpened", (ev) => {
+    if (!chooserEvent) chooserEvent = ev;
+  });
+
+  const waitForChooser = async (ms = 2200) => {
+    const deadline = Date.now() + ms;
+    while (!chooserEvent && Date.now() < deadline) {
+      await sleep(120);
+    }
+    return Boolean(chooserEvent);
+  };
+
+  try {
+    // 1. Quick Flow direct button (e.g. "添加图片", "Add image", "上传媒体", "Upload")
+    const clickedDirect = await trustedClickByExpr(
+      cdp,
+      sessionId,
+      `[...document.querySelectorAll('button')].find((b) => {
+        const r = b.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && /添加图片|Add image|上传媒体|Upload media/i.test((b.innerText || '').trim());
+      })`
+    );
+    if (clickedDirect) {
+      await waitForChooser(2200);
+    }
+
+    // 2. Project prompt box: open "在提示框中添加素材" popover, then click "上传媒体"
+    if (!chooserEvent) {
+      const hasUploadItem = await cdp.evalJs(
+        sessionId,
+        `[...document.querySelectorAll('.cdk-overlay-pane button, .cdk-overlay-pane [role="menuitem"]')].some((b) => {
+          const r = b.getBoundingClientRect();
+          return r.width > 0 && r.height > 0 && /上传媒体|Upload media|Upload/i.test((b.innerText || '').trim());
+        })`
+      ).catch(() => false);
+      if (!hasUploadItem) {
+        await trustedClickByExpr(
+          cdp,
+          sessionId,
+          `document.querySelector('button[aria-label="在提示框中添加素材"], button[aria-label="添加媒体菜单"], button[aria-label="上传"], button[aria-label*="Add media" i], button[aria-label*="Upload" i]')`
+        );
+        await sleep(550);
+      }
+      const clickedUpload = await trustedClickByExpr(
+        cdp,
+        sessionId,
+        `[...document.querySelectorAll('.cdk-overlay-pane button, .cdk-overlay-pane [role="menuitem"]')].find((b) => {
+          const r = b.getBoundingClientRect();
+          return r.width > 0 && r.height > 0 && /上传媒体|Upload media|Upload/i.test((b.innerText || '').trim());
+        })`
+      );
+      if (clickedUpload) {
+        await waitForChooser(2500);
+      }
+    }
+
+    let up;
+    if (chooserEvent?.backendNodeId) {
+      const filesToSet = chooserEvent.mode === "selectMultiple" ? absFiles : [absFiles[0]];
+      await cdp.call("DOM.setFileInputFiles", { files: filesToSet, backendNodeId: chooserEvent.backendNodeId }, sessionId);
+      up = { ok: true, count: filesToSet.length, files: filesToSet, via: "fileChooser", mode: chooserEvent.mode || "selectSingle" };
+    } else {
+      up = await cdp.uploadFiles(sessionId, absFiles, selectors);
+    }
+
+    // Accept Google Flow's one-time "此图片的使用权 / Image rights" confirmation dialog if it appears on upload
+    await sleep(900);
+    await cdp.evalJs(
+      sessionId,
+      `(() => {
+        const vis = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+        const dlg = [...document.querySelectorAll('[role="dialog"], .mat-mdc-dialog-container')].find(
+          (d) => vis(d) && /此图片的使用权|rights to (?:this|the) image|usage rights/i.test(d.innerText || '')
+        );
+        if (!dlg) return false;
+        const agree = [...dlg.querySelectorAll('button')].find(
+          (b) => vis(b) && /^(?:我同意|同意|I agree|Agree)$/i.test((b.innerText || '').trim())
+        );
+        if (agree) { agree.click(); return true; }
+        return false;
+      })()`
+    ).catch(() => {});
+
+    // Close only the "上传媒体" picker overlay if still open (never send Escape blindly into a Quick Flow modal)
+    await cdp.evalJs(
+      sessionId,
+      `(() => {
+        const hasUploadOverlay = [...document.querySelectorAll('.cdk-overlay-pane button, .cdk-overlay-pane [role="menuitem"]')].some((b) => {
+          const r = b.getBoundingClientRect();
+          return r.width > 0 && r.height > 0 && /上传媒体|Upload media|添加到提示|Add to prompt/i.test((b.innerText || '').trim());
+        });
+        if (hasUploadOverlay) {
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        }
+      })()`
+    ).catch(() => {});
+    await sleep(2200);
+    return up;
+  } finally {
+    unsub?.();
+    await cdp.call("Page.setInterceptFileChooserDialog", { enabled: false }, sessionId).catch(() => {});
+  }
 }
 
 async function submitFlowPrompt(cdp, sessionId, prompt) {
@@ -566,7 +686,9 @@ export async function flowGenerateImage({
       const cur =
         (await cdp.evalJs(
           sessionId,
-          `[...document.querySelectorAll('img[alt="显示用户图片的图块"], img[src*="/asb/"]')].filter((i) => i.complete && i.naturalWidth >= 512).map((i) => ({ src: i.src, canon: i.src.replace(/=[^=]+$/, '=s0'), w: i.naturalWidth, h: i.naturalHeight }))`
+          `[...document.querySelectorAll('img[alt="显示用户图片的图块"], img[src*="/asb/"]')]
+            .filter((i) => !/素材|ingredient|reference/i.test(i.alt || '') && i.complete && Math.max(i.naturalWidth, i.naturalHeight) >= 512)
+            .map((i) => ({ src: i.src, canon: i.src.replace(/=[^=]+$/, '=s0'), w: i.naturalWidth, h: i.naturalHeight }))`
         )) || [];
       const seenCanon = new Set();
       newImgs = [];
@@ -902,22 +1024,62 @@ export async function flowRunQuickTool({
       await cdp.assertNoRecaptchaOrBlock(sessionId);
 
       // Ensure Quick Flow pill is active and expand all quick action cards
-      await cdp.clickElement(
+      await cdp.evalJs(
         sessionId,
-        `[...document.querySelectorAll('.home-tab-pill')].find((b) => /快速流程|Quick/i.test(b.innerText || ''))`
+        `(() => {
+          const vis = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+          const qp = [...document.querySelectorAll('.home-tab-pill')].find((b) => vis(b) && /快速流程|Quick/i.test(b.innerText || ''));
+          qp?.click();
+        })()`
       ).catch(() => {});
-      await sleep(450);
-      await cdp.clickElement(sessionId, `document.querySelector('button[aria-label*="快速操作"], .see-all-tile')`).catch(() => {});
-      await sleep(700);
-
-      const cardOpened = await cdp.clickElement(
+      await sleep(500);
+      await cdp.evalJs(
         sessionId,
-        `[...document.querySelectorAll('.quick-action-card')].find((c) => new RegExp(${JSON.stringify(spec.labelRe)}, 'i').test(c.innerText || ''))`
+        `(() => {
+          const more = document.querySelector('button[aria-label*="快速操作"], .see-all-tile');
+          more?.click();
+        })()`
+      ).catch(() => {});
+      await sleep(1100);
+
+      // Click the target card directly by DOM element (avoids coordinate drift during expand animations)
+      const cardInfo = await cdp.evalJs(
+        sessionId,
+        `(() => {
+          const vis = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+          const re = new RegExp(${JSON.stringify(spec.labelRe)}, 'i');
+          const cards = [...document.querySelectorAll('.quick-action-card')].filter(vis);
+          const card = cards.find((c) => re.test((c.innerText || '').trim()));
+          if (!card) return { ok: false, count: cards.length };
+          card.scrollIntoView({ behavior: 'instant', block: 'center' });
+          card.click();
+          return { ok: true, label: (card.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 60) };
+        })()`
       );
-      if (!cardOpened) {
+      if (!cardInfo?.ok) {
         throw new BridgeError("FLOW_TOOL_NOT_FOUND", `Quick Flow card not found for tool=${tool}`);
       }
-      await sleep(1000);
+      await sleep(1100);
+
+      // Verify the opened modal actually matches the requested Quick Flow tool (never run the wrong tool!)
+      const modalCheck = await cdp.evalJs(
+        sessionId,
+        `(() => {
+          const vis = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+          const re = new RegExp(${JSON.stringify(spec.labelRe)}, 'i');
+          const headings = [...document.querySelectorAll('h1, h2, h3, [class*="modal-title"], [class*="dialog-title"], [class*="quick-flow"] header, main')]
+            .filter(vis)
+            .map((e) => (e.innerText || '').trim().slice(0, 160));
+          const headerText = headings.join(' | ');
+          return { ok: re.test(headerText) || headings.length === 0, headerSample: headerText.slice(0, 160) };
+        })()`
+      );
+      if (!modalCheck?.ok) {
+        throw new BridgeError(
+          "FLOW_WRONG_TOOL_OPENED",
+          `Expected Quick Flow tool "${tool}", but modal header was: ${modalCheck?.headerSample || "unknown"}`
+        );
+      }
 
       uploadRes = uploadList.length && !effectiveDryRun ? await attachFlowRefImages(cdp, sessionId, uploadList) : null;
 
@@ -961,7 +1123,7 @@ export async function flowRunQuickTool({
       // while others require or accept prompt text
       beforeUrl = await cdp.evalJs(sessionId, `location.href`);
       beforeImgs = new Set(
-        (await cdp.evalJs(sessionId, `[...document.querySelectorAll('${IMG_TILE_SEL}')].map((i) => i.src)`)) || []
+        (await cdp.evalJs(sessionId, `[...document.querySelectorAll('${IMG_TILE_SEL}')].map((i) => i.src.replace(/=[^=]+$/, '=s0'))`)) || []
       );
       beforeVids = new Set(
         (await cdp.evalJs(sessionId, `[...document.querySelectorAll('video')].map((v) => v.currentSrc || v.src || '').filter(Boolean)`)) || []
@@ -978,9 +1140,10 @@ export async function flowRunQuickTool({
             { timeoutMs: 20000, pollMs: 400, label: "Flow generate button enabled" }
           )
           .catch(() => {});
-        const go = await cdp.clickElement(
+        const go = await trustedClickByExpr(
+          cdp,
           sessionId,
-          `(() => { const b = document.querySelector('button[aria-label="开始生成"], button[aria-label*="Generate" i]'); return b && !b.disabled && b.getAttribute('aria-disabled') !== 'true' ? b : null; })()`
+          `(() => { const vis = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; }; const b = [...document.querySelectorAll('button[aria-label="开始生成"], button[aria-label*="Generate" i]')].find(vis); return b && !b.disabled && b.getAttribute('aria-disabled') !== 'true' ? b : null; })()`
         );
         if (!go) throw new BridgeError("FLOW_SUBMIT_FAILED", `Generate button not found or disabled for ${tool}`);
       }
@@ -994,6 +1157,29 @@ export async function flowRunQuickTool({
     while (Date.now() < deadline) {
       await sleep(3500);
       await cdp.assertNoRecaptchaOrBlock(sessionId);
+      // Guard against unexpected mid-run credit confirmation cards exceeding effectiveMaxCredits
+      const confirmCard = await cdp.evalJs(
+        sessionId,
+        `(() => {
+          const txt = document.body?.innerText || '';
+          const m = txt.match(/要消耗\\s*([\\d,]+)\\s*个点数|spend\\s*([\\d,]+)\\s*credits?/i);
+          if (!m) return null;
+          const n = Number(String(m[1] || m[2]).replace(/,/g, ''));
+          return Number.isFinite(n) ? { credits: n, text: m[0] } : null;
+        })()`
+      ).catch(() => null);
+      if (confirmCard && confirmCard.credits > effectiveMaxCredits) {
+        await trustedClickByExpr(
+          cdp,
+          sessionId,
+          `[...document.querySelectorAll('button, [role="button"], span')].find((el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && el.children.length <= 2 && /^(?:close\\s*)?(?:拒绝|Deny|Reject|Decline)$/i.test((el.innerText || '').trim()); })`
+        ).catch(() => {});
+        throw new BridgeError(
+          "CREDIT_LIMIT_EXCEEDED",
+          `Quick Flow tool "${tool}" unexpectedly asked to spend ${confirmCard.credits} credits (> maxCredits=${effectiveMaxCredits}); auto-rejected.`,
+          confirmCard
+        );
+      }
       if (spec.kind === "video") {
         const vids =
           (await cdp.evalJs(
@@ -1002,12 +1188,35 @@ export async function flowRunQuickTool({
           )) || [];
         outputMedia = vids.filter((v) => !beforeVids.has(v.src));
       } else {
-        const imgs =
-          (await cdp.evalJs(
-            sessionId,
-            `[...document.querySelectorAll('${IMG_TILE_SEL}')].filter((i) => i.complete && i.naturalWidth >= 256).map((i) => ({ src: i.src, w: i.naturalWidth, h: i.naturalHeight }))`
-          )) || [];
-        outputMedia = imgs.filter((i) => !beforeImgs.has(i.src));
+        const pollState = await cdp.evalJs(
+          sessionId,
+          `(() => {
+            const hasStop = !![...document.querySelectorAll('button[aria-label="停止"], button[aria-label*="Stop" i]')].find((b) => {
+              const r = b.getBoundingClientRect();
+              return r.width > 0 && r.height > 0;
+            });
+            // Prefer rendered output tiles and explicitly exclude uploaded input ("素材图片") thumbnails
+            const tiles = [...document.querySelectorAll('img[alt="显示用户图片的图块"], img[alt*="user image" i]')]
+              .filter((i) => i.complete && Math.max(i.naturalWidth, i.naturalHeight) >= 256)
+              .map((i) => ({ src: i.src, canon: i.src.replace(/=[^=]+$/, '=s0'), w: i.naturalWidth, h: i.naturalHeight }));
+            const fallback = tiles.length > 0 ? tiles : [...document.querySelectorAll('${IMG_TILE_SEL}')]
+              .filter((i) => !/素材|ingredient|reference/i.test(i.alt || '') && i.complete && Math.max(i.naturalWidth, i.naturalHeight) >= 256)
+              .map((i) => ({ src: i.src, canon: i.src.replace(/=[^=]+$/, '=s0'), w: i.naturalWidth, h: i.naturalHeight }));
+            return { hasStop, imgs: fallback };
+          })()`
+        );
+        const imgs = pollState?.imgs || [];
+        const seenCanon = new Set();
+        const found = [];
+        for (const img of imgs) {
+          if (beforeImgs.has(img.canon) || seenCanon.has(img.canon)) continue;
+          seenCanon.add(img.canon);
+          found.push(img);
+        }
+        // Only treat output as ready once generation finished (stop button gone) to avoid premature grabs.
+        if (found.length > 0 && !pollState?.hasStop) {
+          outputMedia = found;
+        }
       }
       if (outputMedia.length > 0) break;
     }
