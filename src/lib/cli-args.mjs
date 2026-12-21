@@ -17,7 +17,7 @@ export const VALUE_OPTIONS = new Set([
   "gdrive-folder", "folder", "folder-url", "channel", "url", "id", "file-name", "filename",
   "source", "target", "backup-dir", "only", "key", "value", "surface", "prefix",
   "session", "sessions", "wait-mode", "mode", "model", "thinking", "tool", "file", "ref", "jsonl",
-  "timeout", "upload-timeout", "max-reset-wait", "poll", "max-poll", "stall-timeout", "idle-min",
+  "timeout", "upload-timeout", "max-reset-wait", "poll", "max-poll", "stall-timeout", "dr-stall-timeout", "dr-chart-stall-timeout", "stall-reload-ms", "idle-min",
   "max-page-error-retries", "max-stall-reloads", "auto-out-threshold", "preview",
   "min-responses", "decision", "expect", "index", "types", "match",
   "aspect", "res", "count", "max-credits", "cutout-mode", "white-border",

@@ -20,6 +20,8 @@ export const ALLOWED_CONFIG_KEYS = new Set([
   "newChatPacingMs",
   "maxPoolTabs",
   "idleTabTtlMs",
+  "taskConcurrencyWarnAt",
+  "maxConcurrentTasks",
 ]);
 
 function normalizeAndValidateConfigValue(key, val) {
@@ -45,7 +47,13 @@ function normalizeAndValidateConfigValue(key, val) {
     }
     return Math.round(n);
   }
-  if (key === "autoOutThresholdChars" || key === "newChatPacingMs" || key === "idleTabTtlMs") {
+  if (
+    key === "autoOutThresholdChars" ||
+    key === "newChatPacingMs" ||
+    key === "idleTabTtlMs" ||
+    key === "taskConcurrencyWarnAt" ||
+    key === "maxConcurrentTasks"
+  ) {
     const n = Number(val);
     if (!Number.isFinite(n) || n < 0) {
       throw new Error(`Invalid numeric value for config key "${key}": ${JSON.stringify(val)} (expected >= 0)`);
@@ -219,6 +227,28 @@ export async function deleteSession(sessionKey) {
     delete db.sessions[sessionKey];
     await writeJsonAtomic(STATE_FILE, db);
     return true;
+  });
+}
+
+export async function pruneBareGeminiSessions({ dryRun = true } = {}) {
+  const isBare = (entry) =>
+    entry &&
+    typeof entry === "object" &&
+    entry.surface === "gemini-web" &&
+    String(entry.url || "").trim().replace(/\/+$/, "").toLowerCase() === "https://gemini.google.com/app";
+  if (dryRun) {
+    const db = await loadSessions();
+    const matched = Object.keys(db.sessions).filter((k) => isBare(db.sessions[k]));
+    return { dryRun: true, count: matched.length, keys: matched };
+  }
+  return withBridgeLock("state-db", { surface: "state", action: "prune-bare" }, async () => {
+    const db = await loadSessions();
+    const matched = Object.keys(db.sessions).filter((k) => isBare(db.sessions[k]));
+    for (const k of matched) delete db.sessions[k];
+    if (matched.length > 0) {
+      await writeJsonAtomic(STATE_FILE, db);
+    }
+    return { dryRun: false, count: matched.length, keys: matched };
   });
 }
 

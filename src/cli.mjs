@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { flowExportAsset, flowGenerateImage, flowGenerateVideo, flowRemoveBackground, flowRunQuickTool, inspectFlow } from "./drivers/flow.mjs";
 import { flowMusicDownloadExisting, flowMusicGenerate, getFlowMusicCredits } from "./drivers/flowmusic.mjs";
-import { listDriveFolderWeb, pullFromDriveWeb, uploadFilesToDriveWeb } from "./drivers/gdrive-web.mjs";
+import { listDriveFolderWeb, pullFromDriveWeb, resolveEffectiveDriveFolderPath, uploadFilesToDriveWeb } from "./drivers/gdrive-web.mjs";
 import { confirmDeepResearchPlan, confirmGeminiTaskCard, downloadGeminiArtifacts, pollGeminiSession, resolveAutoApprove, runGeminiBatch, runGeminiWeb, stopGeminiGeneration, waitForGeminiSession, waitForGeminiSessions } from "./drivers/gemini-web.mjs";
 import { askNotebook, exportNotebookStudioArtifacts, generateNotebookStudioArtifacts, inspectNotebook, inspectNotebookStudio, setNotebookInstructions, uploadNotebookSources } from "./drivers/notebook.mjs";
 import { applyChangesToRepo } from "./lib/apply.mjs";
@@ -12,7 +12,7 @@ import { runDoctor } from "./lib/doctor.mjs";
 import { readLockStatus, withBridgeLock } from "./lib/lock.mjs";
 import { runAudioMaster, runStandeeCutout } from "./lib/media.mjs";
 import { packRepository, syncPackedFilesToGdrive } from "./lib/pack.mjs";
-import { ALLOWED_CONFIG_KEYS, deleteSession, getStatePaths, getSurfaceCooldown, listSessions, loadConfig, loadConfigSync, redactConfigForDisplay, unsetConfigKey, updateConfig } from "./lib/state.mjs";
+import { ALLOWED_CONFIG_KEYS, deleteSession, getStatePaths, getSurfaceCooldown, listSessions, loadConfig, loadConfigSync, pruneBareGeminiSessions, redactConfigForDisplay, unsetConfigKey, updateConfig } from "./lib/state.mjs";
 
 function printHelp() {
   console.log(`google-web-bridge (gwb) — Zero-new-profile CLI for Gemini Web, Notebook, Flow, and Flow Music
@@ -28,7 +28,8 @@ Commands:
   worker-prune [--idle-min 30] [--all-idle] [--dry-run]
                                           Close idle/completed zombie tabs inside the worker pool (never touches active tasks or personal tabs)
   worker-rescue [--no-open]               Rescue any abnormally tiny, off-screen, or corner-trapped user Chrome windows
-  sessions [--surface ...]                List saved cross-agent session handoff entries
+  sessions [--surface ...] [--prefix ...] [--prune-bare [--execute]]
+                                          List saved cross-agent session handoff entries (or prune legacy bare /app entries)
   session-delete --key <sessionKey>       Delete a saved session entry
   --version | -v                          Print CLI version
 
@@ -41,7 +42,7 @@ Commands:
   gemini (--prompt <text>|- | --prompt-file <path>) [--mode chat|task] [--model fast|thinking|pro|auto|hydrogen|neon|carbon]
          [--thinking low|medium|high] [--tool none|deep_research|canvas|image|video|music] [--auto-confirm-dr]
          [--session <key>] [--url <url>] [--new] [--temporary] [--file <path> ...] [--no-wait] [--timeout <ms>]
-         [--upload-timeout <ms>] [--wait-for-reset] [--max-reset-wait 5400000] [--ignore-cooldown]
+         [--upload-timeout <ms>] [--wait-for-reset] [--max-reset-wait 5400000] [--ignore-cooldown] [--allow-over-concurrency]
          [--auto-approve|--no-auto-approve]
   gemini-batch --jsonl <path> [--out-dir <dir>] [--concurrency 2] [--mode chat|task] [--model thinking] [--thinking high]
                [--temporary] [--auto-approve|--no-auto-approve]
@@ -50,7 +51,7 @@ Commands:
                                           Download generated file cards (.zip/patches/reports) from a Gemini Task tab
   gemini-wait [--session <key> | --sessions <k1,k2,...>] [--wait-mode all|any] [--out-dir <dir>] [--download-dir <dir>]
               [--continue-on-error] [--url <url>] [--min-responses <n>] [--timeout 3600000] [--poll 4000] [--max-poll 15000]
-              [--stall-timeout 900000] [--stall-reload-ms 240000] [--max-page-error-retries 1] [--max-stall-reloads 2] [--no-auto-stop-on-stall]
+              [--stall-timeout 900000] [--dr-stall-timeout 2700000] [--dr-chart-stall-timeout 1500000] [--stall-reload-ms 240000] [--max-page-error-retries 1] [--max-stall-reloads 2] [--no-auto-stop-on-stall]
               [--out <file>] [--auto-out-threshold 12000] [--preview 2000] [--notify] [--quiet] [--auto-approve|--no-auto-approve]
   gemini-stop [--session <key>] [--url <url>]
                                           Click the Stop button to safely pause an active or stalled Gemini generation
@@ -87,7 +88,7 @@ Commands:
 
 async function main() {
   const { cmd, opts, positionals } = parseArgs(process.argv.slice(2));
-  if (cmd === "help" || cmd === "--help" || cmd === "-h") {
+  if (cmd === "help" || cmd === "--help" || cmd === "-h" || asBool(opts.help, false) || asBool(opts.h, false)) {
     printHelp();
     return;
   }
@@ -235,11 +236,13 @@ async function main() {
       break;
     case "drive-upload": {
       const files = asPathList(opts.file);
-      const folderPath = opts.folder || "ai-collab";
       const folderUrl = opts["folder-url"];
+      const folderPath = resolveEffectiveDriveFolderPath({ folderPath: opts.folder, folderUrl });
       const channel = (opts.channel || "auto").toLowerCase();
+      const timeoutMs = opts.timeout !== undefined ? asNum(opts.timeout) : undefined;
+      const webOpts = { files, folderPath, folderUrl, ...(timeoutMs ? { timeoutMs } : {}) };
       if (channel === "web" || folderUrl) {
-        result = await uploadFilesToDriveWeb({ files, folderPath, folderUrl });
+        result = await uploadFilesToDriveWeb(webOpts);
       } else if (channel === "cli") {
         result = await syncPackedFilesToGdrive(files, folderPath);
       } else {
@@ -277,7 +280,11 @@ async function main() {
       });
       break;
     case "sessions":
-      result = { ok: true, sessions: await listSessions({ surface: opts.surface, prefix: opts.prefix }) };
+      if (asBool(opts["prune-bare"], false)) {
+        result = { ok: true, ...(await pruneBareGeminiSessions({ dryRun: !asBool(opts.execute, false) })) };
+      } else {
+        result = { ok: true, sessions: await listSessions({ surface: opts.surface, prefix: opts.prefix }) };
+      }
       break;
     case "session-delete":
       result = { ok: true, deleted: await deleteSession(opts.key) };
@@ -321,6 +328,7 @@ async function main() {
         waitForReset: asBool(opts["wait-for-reset"], false),
         maxResetWaitMs: asNum(opts["max-reset-wait"], 90 * 60 * 1000),
         ignoreCooldown: asBool(opts["ignore-cooldown"], false),
+        allowOverConcurrency: asBool(opts["allow-over-concurrency"], false),
         keepTabOpen: !asBool(opts["close-tab"], false),
         agent: "cli",
       });
@@ -388,6 +396,8 @@ async function main() {
         pollMs: asNum(opts.poll, 4000),
         maxPollMs: asNum(opts["max-poll"], 15000),
         stallTimeoutMs: asNum(opts["stall-timeout"], 900000),
+        drHardStallMs: opts["dr-stall-timeout"] !== undefined ? asNum(opts["dr-stall-timeout"]) : undefined,
+        drChartStallMs: opts["dr-chart-stall-timeout"] !== undefined ? asNum(opts["dr-chart-stall-timeout"]) : undefined,
         stallReloadMs: opts["stall-reload-ms"] !== undefined ? asNum(opts["stall-reload-ms"]) : undefined,
         maxStallReloadRetries: opts["max-stall-reloads"] !== undefined ? asNum(opts["max-stall-reloads"]) : undefined,
         autoStopOnStall: !asBool(opts["no-auto-stop-on-stall"], false),

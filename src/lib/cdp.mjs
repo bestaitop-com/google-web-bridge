@@ -21,6 +21,11 @@ const WORKER_STATE_FILE = path.join(BRIDGE_HOME, "worker-window.json");
 const MINIMIZED_VIEWPORT = { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false };
 export const DEFAULT_MAX_POOL_TABS = 24;
 export const DEFAULT_IDLE_TAB_TTL_MS = 45 * 60 * 1000;
+export const REUSE_IDLE_TAB_MIN_AGE_MS = 120 * 1000;
+export const GWB_MAIN_TAB_MARKER_PREFIX = "about:blank#gwb-tab-";
+export const GWB_MAIN_IDLE_URL = "about:blank#gwb-idle";
+export const MAIN_IDLE_KEEP_SLOTS = 6;
+export const MAIN_EXTENSION_GROUP_SETTLE_MS = 220;
 const PASSIVE_PRUNE_INTERVAL_MS = 5 * 60 * 1000;
 const WINDOWS_RESERVED_DEVICE_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
 const DOWNLOAD_BLOCKED_SECRET_RE = /^(?:\.env(?:$|\.|rc$)|\.(?:npmrc|pypirc|netrc|git-credentials)$|id_(?:rsa|ed25519|ecdsa))/i;
@@ -447,7 +452,9 @@ export class CdpClient {
         .then(() => true)
         .catch(() => false);
       if (!alive) {
+        const staleSessionId = sessionId;
         this.attachedSessions.delete(targetId);
+        await this.call("Target.detachFromTarget", { sessionId: staleSessionId }, undefined, 1500).catch(() => {});
         sessionId = null;
       }
     }
@@ -525,6 +532,30 @@ export class CdpClient {
   async getWorkerWindowInfo() {
     const saved = await this.readWorkerState();
     const effectiveWindowMode = resolveWindowMode();
+    if (saved?.mode === "main-tabs") {
+      const pages = await this.listPages();
+      const pageMap = new Map(pages.map((p) => [p.targetId, p]));
+      const liveKeys = [];
+      const liveIds = new Set();
+      for (const [k, info] of Object.entries(saved.tabs || {})) {
+        const tid = typeof info === "string" ? info : info?.targetId;
+        if (tid && pageMap.has(tid)) {
+          liveKeys.push(k);
+          liveIds.add(tid);
+        }
+      }
+      if (saved.defaultTargetId && pageMap.has(saved.defaultTargetId)) {
+        liveIds.add(saved.defaultTargetId);
+      }
+      return {
+        active: liveIds.size > 0,
+        mode: "main-tabs",
+        windowMode: effectiveWindowMode,
+        windowId: null,
+        tabCount: liveIds.size,
+        pooledTabs: liveKeys,
+      };
+    }
     const anchorOrPrimary = saved?.anchorTargetId || saved?.targetId;
     if (!anchorOrPrimary && !saved?.windowId) return { active: false, mode: effectiveWindowMode };
     const pages = await this.listPages();
@@ -549,39 +580,116 @@ export class CdpClient {
     };
   }
 
-  async _isWorkerTabBusy(targetId) {
-    try {
-      const { sessionId: esid } = await this.attachTab(targetId);
-      return Boolean(
-        await this.evalJs(
-          esid,
-          `(() => {
-            const vis = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
-            const hasStop = [...document.querySelectorAll('button, .stop-icon')].some((b) => {
-              if (!vis(b)) return false;
-              if (typeof b.closest === 'function' && b.closest('bard-sidenav, mat-sidenav, [role="navigation"], conversations-list, side-navigation-content, .conversation-actions-menu-button')) return false;
-              if (/stop-button|stop-icon/i.test(String(b.className || ''))) return true;
-              const aria = String(b.getAttribute?.('aria-label') || '').trim();
-              if (/更多选项|More options|菜单|Menu/i.test(aria)) return false;
-              return /^(?:停止回答|停止生成|停止研究|停止|Stop response|Stop generating|Stop research|Stop)$/i.test(aria);
-            });
-            if (hasStop) return true;
-            const resps = [...document.querySelectorAll('model-response, [data-test-id="model-response"]')];
-            const latest = resps[resps.length - 1];
-            const ts = latest?.getAttribute?.('data-turn-status') || '';
-            if (ts && ts !== 'settled') return true;
-            const subRows = [...document.querySelectorAll('remy-subagents-status-row, [class*="subagents-status-row"]')];
-            if (subRows.some((r) => vis(r) && !/已完成|Completed|Done|All agents finished/i.test(r.innerText || ''))) return true;
-            const confirmBtns = [...document.querySelectorAll('button')].filter((b) => vis(b) && /^(?:允许|Allow)$/i.test((b.textContent || '').trim()));
-            if (confirmBtns.length > 0) return true;
-            return false;
-          })()`,
-          { timeoutMs: 3000 }
-        )
-      );
-    } catch {
-      return false;
+  async countActiveHeavyGeminiJobs({ excludeTabKey = null, taskSessionKeys = null, drSessionKeys = null } = {}) {
+    const saved = await this.readWorkerState();
+    const tabs = saved?.tabs && typeof saved.tabs === "object" ? saved.tabs : {};
+    const pages = await this.listPages().catch(() => []);
+    const pageMap = new Map(pages.map((p) => [p.targetId, p]));
+    const seenTargets = new Set();
+    const items = [];
+    let taskCount = 0;
+    let drCount = 0;
+    let unknownCount = 0;
+    for (const [k, info] of Object.entries(tabs)) {
+      if (!k.startsWith("gemini:")) continue;
+      if (excludeTabKey && k === excludeTabKey) continue;
+      const tid = typeof info === "string" ? info : info?.targetId;
+      if (!tid || seenTargets.has(tid)) continue;
+      const page = pageMap.get(tid);
+      if (!page || !/^https:\/\/gemini\.google\.com\/app/i.test(String(page.url || ""))) continue;
+      const sessionKey = k.slice("gemini:".length);
+      let kind = null;
+      if (taskSessionKeys instanceof Set && taskSessionKeys.has(sessionKey)) {
+        kind = "task";
+      } else if (drSessionKeys instanceof Set && drSessionKeys.has(sessionKey)) {
+        kind = "deep_research";
+      } else if (sessionKey.startsWith("adhoc-") || (!(taskSessionKeys instanceof Set) && !(drSessionKeys instanceof Set))) {
+        kind = "task";
+      } else {
+        continue;
+      }
+      seenTargets.add(tid);
+      const activity = await this._probeTabBusyState(tid);
+      if (activity === "busy" || activity === "unknown") {
+        if (kind === "deep_research") drCount++;
+        else taskCount++;
+        if (activity === "unknown") unknownCount++;
+        items.push({
+          tabKey: k,
+          sessionKey,
+          kind,
+          targetId: tid,
+          url: page.url,
+          ...(activity === "unknown" ? { uncertain: true } : {}),
+        });
+      }
     }
+    return { count: items.length, taskCount, drCount, unknownCount, items };
+  }
+
+  async countActiveGeminiTasks({ excludeTabKey = null, taskSessionKeys = null } = {}) {
+    return this.countActiveHeavyGeminiJobs({ excludeTabKey, taskSessionKeys, drSessionKeys: null });
+  }
+
+  async _probeTabBusyState(targetId) {
+    let tempSessionId = null;
+    try {
+      let esid = this.attachedSessions.get(targetId) || null;
+      if (esid) {
+        const alive = await this.call("Runtime.evaluate", { expression: "1", returnByValue: true }, esid, 2000)
+          .then(() => true)
+          .catch(() => false);
+        if (!alive) {
+          this.attachedSessions.delete(targetId);
+          esid = null;
+        }
+      }
+      if (!esid) {
+        const res = await this.call("Target.attachToTarget", { targetId, flatten: true }, undefined, 4000);
+        esid = res?.sessionId || null;
+        tempSessionId = esid;
+      }
+      if (!esid) return "unknown";
+      const val = await this.evalJs(
+        esid,
+        `(() => {
+          const vis = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+          const hasStop = [...document.querySelectorAll('button, .stop-icon')].some((b) => {
+            if (!vis(b)) return false;
+            if (typeof b.closest === 'function' && b.closest('bard-sidenav, mat-sidenav, [role="navigation"], conversations-list, side-navigation-content, .conversation-actions-menu-button')) return false;
+            if (/stop-button|stop-icon/i.test(String(b.className || ''))) return true;
+            const aria = String(b.getAttribute?.('aria-label') || '').trim();
+            if (/更多选项|More options|菜单|Menu/i.test(aria)) return false;
+            return /^(?:停止回答|停止生成|停止研究|停止|Stop response|Stop generating|Stop research|Stop)$/i.test(aria);
+          });
+          if (hasStop) return true;
+          const resps = [...document.querySelectorAll('model-response, [data-test-id="model-response"]')];
+          const latest = resps[resps.length - 1];
+          const ts = latest?.getAttribute?.('data-turn-status') || '';
+          if (ts && ts !== 'settled') return true;
+          const subRows = [...document.querySelectorAll('remy-subagents-status-row, [class*="subagents-status-row"]')];
+          if (subRows.some((r) => vis(r) && !/已完成|Completed|Done|All agents finished/i.test(r.innerText || ''))) return true;
+          const confirmBtns = [...document.querySelectorAll('button')].filter((b) => vis(b) && /^(?:允许|Allow)$/i.test((b.textContent || '').trim()));
+          if (confirmBtns.length > 0) return true;
+          return false;
+        })()`,
+        { timeoutMs: 3500 }
+      );
+      return val ? "busy" : "idle";
+    } catch {
+      return "unknown";
+    } finally {
+      if (tempSessionId) {
+        await this.call("Target.detachFromTarget", { sessionId: tempSessionId }, undefined, 2000).catch(() => {});
+      }
+    }
+  }
+
+  async _isWorkerTabBusy(targetId, { failClosed = true } = {}) {
+    const state = await this._probeTabBusyState(targetId);
+    if (state === "busy") return true;
+    if (state === "idle") return false;
+    return Boolean(failClosed);
   }
 
   /**
@@ -591,6 +699,7 @@ export class CdpClient {
    */
   async pruneIdleWorkerTabs({
     idleMs = undefined,
+    bareAppIdleMs = 10 * 60 * 1000,
     allIdle = false,
     dryRun = false,
     excludeTabKey = null,
@@ -603,8 +712,10 @@ export class CdpClient {
     const pageMap = new Map(pages.map((p) => [p.targetId, p]));
 
     const closed = [];
+    const reset = [];
     const kept = [];
     const removedStaleEntries = [];
+    const isMainTabs = saved?.mode === "main-tabs";
     // Deduplicate stale alias keys pointing to the same targetId: keep only the newest lastUsedAt key per targetId
     const newestKeyByTarget = new Map();
     for (const [key, info] of Object.entries(tabs)) {
@@ -616,6 +727,7 @@ export class CdpClient {
       }
     }
     const entries = Object.entries(tabs).sort((a, b) => (a[1]?.lastUsedAt || 0) - (b[1]?.lastUsedAt || 0));
+    let remainingActiveSlots = entries.filter(([, info]) => info?.targetId && pageMap.has(info.targetId)).length;
 
     for (const [key, info] of entries) {
       if (excludeTabKey && key === excludeTabKey) {
@@ -634,7 +746,10 @@ export class CdpClient {
         continue;
       }
       const ageMs = Math.max(0, nowMs - (Number(info?.lastUsedAt) || 0));
-      const eligible = allIdle || (effectiveIdleMs > 0 && ageMs >= effectiveIdleMs);
+      const isBareAppUrl = String(page.url || "").trim().replace(/\/+$/, "").toLowerCase() === "https://gemini.google.com/app";
+      const bareLimitMs = Number(bareAppIdleMs) > 0 ? Number(bareAppIdleMs) : effectiveIdleMs;
+      const tabIdleLimitMs = isBareAppUrl && effectiveIdleMs > 0 ? Math.min(effectiveIdleMs, bareLimitMs) : effectiveIdleMs;
+      const eligible = allIdle || (tabIdleLimitMs > 0 && ageMs >= tabIdleLimitMs);
       if (!eligible) {
         kept.push({
           tabKey: key,
@@ -646,21 +761,45 @@ export class CdpClient {
         });
         continue;
       }
-      const busy = await this._isWorkerTabBusy(info.targetId);
-      if (busy) {
+      const activity = await this._probeTabBusyState(info.targetId);
+      if (activity !== "idle") {
         kept.push({
           tabKey: key,
           targetId: info.targetId,
           url: page.url,
           title: page.title || null,
           idleSec: Math.round(ageMs / 1000),
-          reason: "active_busy",
+          reason: activity === "unknown" ? "busy_probe_unknown" : "active_busy",
         });
         continue;
       }
       if (!dryRun) {
+        if (isMainTabs && !allIdle && remainingActiveSlots <= MAIN_IDLE_KEEP_SLOTS) {
+          if (!String(page.url || "").startsWith(GWB_MAIN_IDLE_URL)) {
+            const { sessionId: rsid } = await this.attachTab(info.targetId);
+            await this.navigateTab(rsid, GWB_MAIN_IDLE_URL).catch(() => {});
+            reset.push({
+              tabKey: key,
+              targetId: info.targetId,
+              prevUrl: page.url,
+              idleSec: Math.round(ageMs / 1000),
+            });
+            tabs[key] = { ...info, url: GWB_MAIN_IDLE_URL, lastUsedAt: info.lastUsedAt || nowMs };
+          } else {
+            kept.push({
+              tabKey: key,
+              targetId: info.targetId,
+              url: page.url,
+              title: page.title || null,
+              idleSec: Math.round(ageMs / 1000),
+              reason: "already_blank_slot",
+            });
+          }
+          continue;
+        }
         await this.closeTab(info.targetId).catch(() => {});
         delete tabs[key];
+        remainingActiveSlots = Math.max(0, remainingActiveSlots - 1);
       }
       closed.push({
         tabKey: key,
@@ -684,6 +823,7 @@ export class CdpClient {
           !closedSet.has(saved.defaultTargetId)
       );
       let canCloseEmptyWindow =
+        saved.mode !== "main-tabs" &&
         Boolean(anchorId && pageMap.has(anchorId)) &&
         kept.length === 0 &&
         Object.keys(tabs).length === 0 &&
@@ -718,11 +858,13 @@ export class CdpClient {
       allIdle: Boolean(allIdle),
       idleMs: effectiveIdleMs,
       closedCount: closed.length,
+      resetCount: reset.length,
       keptCount: kept.length,
       removedStaleEntriesCount: removedStaleEntries.length,
       remainingPoolTabs: Object.keys(tabs).length,
       closedWorkerWindow,
       ...(dryRun ? { wouldClose: closed } : { closed }),
+      ...(reset.length > 0 ? { reset } : {}),
       kept,
       removedStaleEntries,
     };
@@ -839,6 +981,14 @@ export class CdpClient {
 
   async closeWorkerWindow() {
     const saved = await this.readWorkerState();
+    if (saved?.mode === "main-tabs") {
+      return {
+        closed: false,
+        mode: "main-tabs",
+        closedTabs: 0,
+        reason: "windowMode=main has no dedicated worker window; refusing to close user main Chrome window (use worker-prune to manage idle GWB tabs)",
+      };
+    }
     if (!saved?.targetId && !saved?.anchorTargetId && !saved?.windowId) {
       return { closed: false, reason: "no saved worker window" };
     }
@@ -992,11 +1142,199 @@ export class CdpClient {
    * inside the ghost worker window so multiple conversations can stream concurrently without clobbering
    * each other. Without `tabKey`, reuses `defaultTargetId` cleanly without disturbing pooled `tabKey` tabs.
    */
-  async openWorkerTab(url, { reuseIfUrlStartsWith = null, tabKey = null, maxPoolTabs = undefined } = {}) {
+  async _openMainPooledTab(
+    url,
+    {
+      reuseIfUrlStartsWith = null,
+      tabKey = null,
+      maxPoolTabs = undefined,
+      reuseIdleMinAgeMs = REUSE_IDLE_TAB_MIN_AGE_MS,
+      settleMs = MAIN_EXTENSION_GROUP_SETTLE_MS,
+    } = {}
+  ) {
+    const effectiveMaxPoolTabs = resolveMaxPoolTabs(maxPoolTabs);
+    const pages = await this.listPages();
+    const pageMap = new Map(pages.map((p) => [p.targetId, p]));
+    const prevSaved = await this.readWorkerState();
+    const saved =
+      prevSaved?.mode === "main-tabs"
+        ? { ...prevSaved }
+        : {
+            mode: "main-tabs",
+            windowId: null,
+            anchorTargetId: null,
+            targetId: null,
+            defaultTargetId: null,
+            tabs: {},
+            lastPrunedAt: 0,
+            createdAt: new Date().toISOString(),
+          };
+
+    const tabs = {};
+    for (const [k, val] of Object.entries(saved.tabs || {})) {
+      const tid = typeof val === "string" ? val : val?.targetId;
+      if (tid && pageMap.has(tid)) {
+        tabs[k] = typeof val === "object" ? { ...val, targetId: tid } : { targetId: tid, url: pageMap.get(tid).url, lastUsedAt: Date.now() };
+      }
+    }
+    const ownedIds = new Set(Object.values(tabs).map((v) => v.targetId));
+    if (saved.defaultTargetId && pageMap.has(saved.defaultTargetId)) ownedIds.add(saved.defaultTargetId);
+
+    const finalizeMainTab = async (targetId, sessionId, { reused, alreadyThere, matchReason, reusedFromTabKey = null }) => {
+      if (tabKey) {
+        for (const [otherKey, otherInfo] of Object.entries(tabs)) {
+          if (otherKey !== tabKey && otherInfo?.targetId === targetId) {
+            delete tabs[otherKey];
+          }
+        }
+        tabs[tabKey] = {
+          targetId,
+          url: alreadyThere ? pageMap.get(targetId)?.url || url : url,
+          lastUsedAt: Date.now(),
+        };
+        if (saved.defaultTargetId === targetId) saved.defaultTargetId = null;
+      } else {
+        saved.defaultTargetId = targetId;
+        saved.targetId = targetId;
+      }
+      saved.tabs = tabs;
+      await this.writeWorkerState(saved);
+      return {
+        targetId,
+        sessionId,
+        isWorker: true,
+        reused,
+        alreadyThere,
+        matchReason,
+        ...(reusedFromTabKey ? { reusedFromTabKey } : {}),
+        windowId: null,
+      };
+    };
+
+    // 1. Exact tabKey match
+    if (tabKey && tabs[tabKey] && pageMap.has(tabs[tabKey].targetId)) {
+      const p = pageMap.get(tabs[tabKey].targetId);
+      const { targetId, sessionId } = await this.attachTab(p.targetId);
+      const alreadyThere = Boolean(reuseIfUrlStartsWith && p.url && p.url.startsWith(reuseIfUrlStartsWith));
+      if (!alreadyThere) await this.navigateTab(sessionId, url);
+      return finalizeMainTab(targetId, sessionId, { reused: true, alreadyThere, matchReason: "tabKey" });
+    }
+
+    // 2. URL-prefix match strictly inside GWB-owned main tabs (never hijacks personal tabs)
+    if (reuseIfUrlStartsWith) {
+      const match = [...ownedIds]
+        .map((id) => pageMap.get(id))
+        .find((p) => p && p.url && p.url.startsWith(reuseIfUrlStartsWith));
+      if (match) {
+        const { targetId, sessionId } = await this.attachTab(match.targetId);
+        return finalizeMainTab(targetId, sessionId, { reused: true, alreadyThere: true, matchReason: "urlMatch" });
+      }
+    }
+
+    // 3. Callers without tabKey reuse defaultTargetId without touching pinned session tabs
+    if (!tabKey) {
+      const pinnedIds = new Set(Object.values(tabs).map((v) => v.targetId));
+      if (saved.defaultTargetId && pageMap.has(saved.defaultTargetId) && !pinnedIds.has(saved.defaultTargetId)) {
+        const { targetId, sessionId } = await this.attachTab(saved.defaultTargetId);
+        await this.navigateTab(sessionId, url);
+        return finalizeMainTab(targetId, sessionId, { reused: true, alreadyThere: false, matchReason: "defaultTab" });
+      }
+    }
+
+    // 4. Passive idle memory reclamation (reset old idle tabs back to about:blank#gwb-idle so GWB group stays alive)
+    const passiveIdleMs = resolveIdleTabTtlMs();
+    const nowTs = Date.now();
+    if (passiveIdleMs > 0 && nowTs - (Number(saved.lastPrunedAt) || 0) >= PASSIVE_PRUNE_INTERVAL_MS && Object.keys(tabs).length > 0) {
+      for (const [idleKey, idleInfo] of Object.entries(tabs)) {
+        if (tabKey && idleKey === tabKey) continue;
+        const p = pageMap.get(idleInfo.targetId);
+        if (!p || nowTs - (Number(idleInfo.lastUsedAt) || 0) < passiveIdleMs) continue;
+        if (String(p.url || "").startsWith(GWB_MAIN_IDLE_URL)) continue;
+        const activity = await this._probeTabBusyState(idleInfo.targetId);
+        if (activity === "idle") {
+          if (Object.keys(tabs).length > MAIN_IDLE_KEEP_SLOTS) {
+            await this.closeTab(idleInfo.targetId).catch(() => {});
+            delete tabs[idleKey];
+          } else {
+            const { sessionId: rsid } = await this.attachTab(idleInfo.targetId);
+            await this.navigateTab(rsid, GWB_MAIN_IDLE_URL).catch(() => {});
+            tabs[idleKey] = { ...idleInfo, url: GWB_MAIN_IDLE_URL };
+            p.url = GWB_MAIN_IDLE_URL;
+          }
+        }
+      }
+      saved.lastPrunedAt = nowTs;
+    }
+
+    // 5. Reuse idle blank slots immediately, or oldest pooled tab idle >= reuseIdleMinAgeMs (fail-closed)
+    const minAge = Math.max(0, Number(reuseIdleMinAgeMs) || 0);
+    const reuseCandidates = Object.entries(tabs)
+      .filter(([k, info]) => {
+        if (tabKey && k === tabKey) return false;
+        const p = pageMap.get(info.targetId);
+        if (!p) return false;
+        if (String(p.url || "").startsWith("about:blank#gwb-")) return true;
+        return nowTs - (Number(info.lastUsedAt) || 0) >= minAge;
+      })
+      .sort((a, b) => {
+        const aBlank = String(pageMap.get(a[1].targetId)?.url || "").startsWith("about:blank#gwb-") ? 0 : 1;
+        const bBlank = String(pageMap.get(b[1].targetId)?.url || "").startsWith("about:blank#gwb-") ? 0 : 1;
+        if (aBlank !== bBlank) return aBlank - bBlank;
+        return (Number(a[1].lastUsedAt) || 0) - (Number(b[1].lastUsedAt) || 0);
+      });
+    for (const [oldKey, oldInfo] of reuseCandidates) {
+      const p = pageMap.get(oldInfo.targetId);
+      const isBlank = String(p?.url || "").startsWith("about:blank#gwb-");
+      if (!isBlank) {
+        const activity = await this._probeTabBusyState(oldInfo.targetId);
+        if (activity !== "idle") continue;
+      }
+      const { targetId, sessionId } = await this.attachTab(oldInfo.targetId);
+      await this.navigateTab(sessionId, url);
+      delete tabs[oldKey];
+      return finalizeMainTab(targetId, sessionId, {
+        reused: true,
+        alreadyThere: false,
+        matchReason: isBlank ? "reusedBlankSlot" : "reusedIdleTab",
+        reusedFromTabKey: oldKey,
+      });
+    }
+
+    // 6. Evict oldest idle slot if pool reached maxPoolTabs
+    const tabEntries = Object.entries(tabs);
+    if (tabKey && tabEntries.length >= effectiveMaxPoolTabs) {
+      tabEntries.sort((a, b) => (a[1].lastUsedAt || 0) - (b[1].lastUsedAt || 0));
+      for (const [evictKey, evictInfo] of tabEntries) {
+        if (Object.keys(tabs).length < effectiveMaxPoolTabs) break;
+        const activity = await this._probeTabBusyState(evictInfo.targetId);
+        if (activity === "idle") {
+          await this.closeTab(evictInfo.targetId).catch(() => {});
+          delete tabs[evictKey];
+        }
+      }
+    }
+
+    // 7. Spawn a brand-new background tab in main Chrome using #gwb-tab-* marker so optional
+    // extensions/gwb-tab-group places it into a collapsed "GWB" tab group before navigating away.
+    const markerUrl = `${GWB_MAIN_TAB_MARKER_PREFIX}${crypto.randomBytes(4).toString("hex")}`;
+    const { targetId, sessionId } = await this.createTab(markerUrl, { background: true });
+    if (settleMs > 0) {
+      await sleep(settleMs);
+    }
+    if (url && url !== "about:blank" && url !== markerUrl) {
+      await this.navigateTab(sessionId, url);
+    }
+    return finalizeMainTab(targetId, sessionId, { reused: false, alreadyThere: false, matchReason: "spawnedMain" });
+  }
+
+  async openWorkerTab(
+    url,
+    { reuseIfUrlStartsWith = null, tabKey = null, maxPoolTabs = undefined, reuseIdleMinAgeMs = REUSE_IDLE_TAB_MIN_AGE_MS } = {}
+  ) {
     const effectiveMaxPoolTabs = resolveMaxPoolTabs(maxPoolTabs);
     const mode = resolveWindowMode();
     if (mode === "main") {
-      return { ...(await this.createTab(url, { background: true })), isWorker: false, created: true };
+      return this._openMainPooledTab(url, { reuseIfUrlStartsWith, tabKey, maxPoolTabs: effectiveMaxPoolTabs, reuseIdleMinAgeMs });
     }
 
     const pages = await this.listPages();
@@ -1019,6 +1357,7 @@ export class CdpClient {
       const { targetId: anchorTargetId } = await this.call("Target.createTarget", {
         url: anchorUrl,
         newWindow: true,
+        background: true,
         left: HEALTHY_WORKER_NORMAL_BOUNDS.left,
         top: HEALTHY_WORKER_NORMAL_BOUNDS.top,
         width: HEALTHY_WORKER_NORMAL_BOUNDS.width,
@@ -1265,8 +1604,8 @@ export class CdpClient {
           continue;
         }
         if (nowTs - (Number(idleInfo.lastUsedAt) || 0) < passiveIdleMs) continue;
-        const busy = await this._isWorkerTabBusy(idleInfo.targetId);
-        if (!busy) {
+        const activity = await this._probeTabBusyState(idleInfo.targetId);
+        if (activity === "idle") {
           await this.closeTab(idleInfo.targetId).catch(() => {});
           delete tabs[idleKey];
         }
@@ -1285,11 +1624,57 @@ export class CdpClient {
           delete tabs[evictKey];
           continue;
         }
-        const streaming = await this._isWorkerTabBusy(evictInfo.targetId);
-        if (!streaming) {
+        const activity = await this._probeTabBusyState(evictInfo.targetId);
+        if (activity === "idle") {
           await this.closeTab(evictInfo.targetId);
           delete tabs[evictKey];
         }
+      }
+    }
+
+    // Zero-flash reuse: inside minimized-worker on Windows, Chromium's window.open() temporarily restores
+    // the minimized window onto the user's screen. Navigating an already-open idle pooled tab in-place
+    // avoids calling window.open() completely while keeping permanent /app/<id> URLs safe in sessions.json.
+    if (needsViewportOverride && saved?.mode === "minimized-worker" && Object.keys(tabs).length > 0) {
+      const minAge = Math.max(0, Number(reuseIdleMinAgeMs) || 0);
+      const candidates = Object.entries(tabs)
+        .filter(([k, info]) => {
+          if (tabKey && k === tabKey) return false;
+          if (!info?.targetId || info.targetId === saved.anchorTargetId) return false;
+          if (!pageMap.has(info.targetId)) return false;
+          return nowTs - (Number(info.lastUsedAt) || 0) >= minAge;
+        })
+        .sort((a, b) => (Number(a[1].lastUsedAt) || 0) - (Number(b[1].lastUsedAt) || 0));
+      for (const [oldKey, oldInfo] of candidates) {
+        const activity = await this._probeTabBusyState(oldInfo.targetId);
+        if (activity !== "idle") continue;
+        const { targetId: reuseTargetId, sessionId: reuseSessionId } = await this.attachTab(oldInfo.targetId);
+        await this._applyMinimizedViewport(reuseSessionId);
+        await this.navigateTab(reuseSessionId, url);
+        delete tabs[oldKey];
+        for (const [otherKey, otherInfo] of Object.entries(tabs)) {
+          if (otherInfo?.targetId === reuseTargetId && (!tabKey || otherKey !== tabKey)) {
+            delete tabs[otherKey];
+          }
+        }
+        if (tabKey) {
+          tabs[tabKey] = { targetId: reuseTargetId, url, lastUsedAt: Date.now() };
+        } else {
+          saved.defaultTargetId = reuseTargetId;
+          saved.targetId = reuseTargetId;
+        }
+        saved.tabs = tabs;
+        await this.writeWorkerState(saved);
+        return {
+          targetId: reuseTargetId,
+          sessionId: reuseSessionId,
+          isWorker: true,
+          reused: true,
+          alreadyThere: false,
+          matchReason: "reusedIdleTab",
+          reusedFromTabKey: oldKey,
+          windowId: saved.windowId || null,
+        };
       }
     }
 

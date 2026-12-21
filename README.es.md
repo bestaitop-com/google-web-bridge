@@ -33,7 +33,7 @@ cd google-web-bridge
 npm install
 npm test
 # Muy recomendado: registrar `gwb` globalmente + copiar la carpeta completa `./skills/google-web-bridge/`
-# (la espera en segundo plano con `gwb gemini-wait` a 0 tokens ahorra entre un 70% y un 80% de tokens de IA local)
+# (las tareas largas esperan localmente con `gwb gemini-wait --notify` usando 0 tokens LLM y guardan salidas >12.000 caracteres en disco)
 npm link
 # Ej.: cp -R ./skills/google-web-bridge ~/.claude/skills/ (en Cursor: ~/.cursor/skills/)
 ```
@@ -44,7 +44,9 @@ npm link
 
 - **Opción B1 — Instancia principal (sin iniciar sesión otra vez)**: Activa `chrome://inspect/#remote-debugging` en tu navegador habitual. En Chrome 144+, haz clic en **Permitir** una sola vez al conectar el demonio tras abrir Chrome; el resto de la sesión funciona sin más diálogos.
 - **Opción B2 — Instancia dedicada o personalizada (0 ventanas emergentes entre reinicios)**: Inicia Chromium con un `--user-data-dir` no predeterminado y `--remote-debugging-port=9222`, inicia sesión una vez y ejecuta `gwb config set devtoolsPortFile "<ruta>/DevToolsActivePort"` para mantener sincronizados MCP, CLI y el demonio.
-- **Auto-recuperación silenciosa y pausa ante bloqueos**: Ante `page_error` reintenta en silencio 1 vez; ante `stalled` recarga la pestaña hasta 2 veces por defecto (recarga temprana a los 4 min + confirmación a los 15 min) y espera 60 s antes de pulsar Stop automáticamente; ante `browser_disconnected` reintenta hasta 5 veces (reiniciando `gwb daemon`). Las salidas de más de 12.000 caracteres se guardan automáticamente en `~/.google-web-bridge/outputs/`. Solo notifica con opciones (`recovery.userChoices`) cuando se agotan los reintentos o se requiere acción manual (`auth_expired`, `blocked_recaptcha`, `rate_limited`).
+- **Modo de pestañas en segundo plano (`windowMode`)**: Por defecto `worker` (ventana minimizada `GWB Worker (Background AI)`). Para una sola ventana sin parpadeos, usa `gwb config set windowMode main` junto con la extensión opcional sin red [`extensions/gwb-tab-group/`](./extensions/gwb-tab-group/) (grupo `GWB` colapsado a la izquierda y `autoDiscardable: false`).
+- **Auto-recuperación silenciosa y pausa ante bloqueos**: Ante `page_error` reintenta en silencio 1 vez; ante `stalled` recarga la pestaña hasta 2 veces por defecto (4 min temprana + 15 min final; DR alerta a los 25 min en gráficos / 45 min total) y espera 60 s antes de pulsar Stop; ante `browser_disconnected` reintenta hasta 5 veces (reiniciando `gwb daemon`). Las salidas >12.000 caracteres se guardan automáticamente y solo notifica con `recovery.userChoices` si hace falta acción manual.
+- **Riesgo honesto**: Sin extracción de cookies, sin proxy y sin evasión de CAPTCHA — pero **no es "riesgo cero"**: ráfagas intensas pueden activar reCAPTCHA/límites y el abuso conlleva riesgo de ToS. Para SLA oficial usa la API de pago de Gemini.
 
 ```bash
 node src/cli.mjs daemon start

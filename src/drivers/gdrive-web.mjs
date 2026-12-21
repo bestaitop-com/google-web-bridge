@@ -24,6 +24,47 @@ export function extractDriveId(urlOrId) {
   return { id: null, kind: "unknown" };
 }
 
+export function resolveEffectiveDriveFolderPath({ folderPath, folderUrl } = {}) {
+  if (folderPath !== undefined && folderPath !== null) {
+    return String(folderPath).trim();
+  }
+  return folderUrl ? "" : "ai-collab";
+}
+
+export function resolveDriveUploadWaitBudget(timeoutMs = 180000, deadlineAtMs = null, nowMs = Date.now()) {
+  const requested = Math.max(5000, Number(timeoutMs) || 180000);
+  if (deadlineAtMs === null || deadlineAtMs === undefined || !Number.isFinite(Number(deadlineAtMs))) {
+    return requested;
+  }
+  const remaining = Number(deadlineAtMs) - nowMs - 5000;
+  return Math.max(0, Math.min(requested, remaining));
+}
+
+export function matchDriveUploadedItems(items = [], expectedNames = []) {
+  return expectedNames
+    .map((name) => {
+      const exact = items.find((it) => it.name === name);
+      const found = exact || items.find((it) => String(it.name || "").includes(name) || String(it.rawText || "").includes(name));
+      return found ? { file: name, fileId: found.id, url: `https://drive.google.com/file/d/${found.id}/view` } : null;
+    })
+    .filter(Boolean);
+}
+
+async function waitForDriveItemsSettled(cdp, sessionId, timeoutMs = 8000) {
+  await cdp
+    .waitForCondition(
+      sessionId,
+      `(() => {
+        if (document.querySelectorAll('[data-id][role="row"], [data-id][data-target="doc"]').length > 0) return true;
+        const mainText = document.querySelector('[role="main"]')?.textContent || '';
+        return /\\u5c06\\u6587\\u4ef6\\u62d6\\u653e\\u5230\\u6b64\\u5904|Drop files here|\\u6ca1\\u6709\\u4efb\\u4f55\\u5185\\u5bb9|No items|\\u6b64\\u6587\\u4ef6\\u5939\\u4e3a\\u7a7a|This folder is empty/i.test(mainText);
+      })()`,
+      { timeoutMs, pollMs: 350, label: "Google Drive items settled" }
+    )
+    .catch(() => {});
+  await sleep(400);
+}
+
 async function waitForDriveReady(cdp, sessionId, timeoutMs = 35000) {
   await cdp.waitForCondition(
     sessionId,
@@ -156,9 +197,17 @@ async function ensureFolderPathOnDriveWeb(cdp, sessionId, folderPath, baseFolder
   }
 
   for (const seg of segments) {
-    const items = await readDriveItems(cdp, sessionId);
+    await waitForDriveItemsSettled(cdp, sessionId);
+    let items = await readDriveItems(cdp, sessionId);
     let hit = items.find((it) => it.isFolder && it.name === seg)
       || items.find((it) => it.isFolder && (it.rawText.startsWith(seg) || it.aria.startsWith(seg)));
+    if (!hit) {
+      // Retry once after Drive's virtualized list finishes hydrating before creating a new folder.
+      await sleep(1200);
+      items = await readDriveItems(cdp, sessionId);
+      hit = items.find((it) => it.isFolder && it.name === seg)
+        || items.find((it) => it.isFolder && (it.rawText.startsWith(seg) || it.aria.startsWith(seg)));
+    }
 
     if (!hit) {
       await openNewMenu(cdp, sessionId);
@@ -241,13 +290,15 @@ async function ensureFolderPathOnDriveWeb(cdp, sessionId, folderPath, baseFolder
  */
 export async function uploadFilesToDriveWeb({
   files = [],
-  folderPath = "ai-collab",
+  folderPath = undefined,
   folderUrl = null,
   timeoutMs = 180000,
+  deadlineAtMs = null,
 }) {
   if (!files || files.length === 0) {
     throw new BridgeError("INVALID_ARGUMENT", "At least one file path is required");
   }
+  const effectiveFolderPath = resolveEffectiveDriveFolderPath({ folderPath, folderUrl });
   const absFiles = files.map((f) => {
     const abs = path.resolve(f);
     if (!fs.existsSync(abs)) throw new BridgeError("FILE_NOT_FOUND", `File does not exist: ${abs}`);
@@ -257,152 +308,191 @@ export async function uploadFilesToDriveWeb({
     return abs;
   });
 
-  return withBridgeLock("chrome-bridge", { surface: "gdrive-web", action: "upload" }, async () => {
-    await waitForSurfacePacing("gdrive-web", 1500);
-    const cdp = await CdpClient.acquire();
-    try {
-      const startUrl = folderUrl || DRIVE_MY_DRIVE;
-      const { sessionId } = await cdp.openWorkerTab(startUrl);
-      await waitForDriveReady(cdp, sessionId);
-      await cdp.assertNoRecaptchaOrBlock(sessionId);
-
-      const dest = folderPath
-        ? await ensureFolderPathOnDriveWeb(cdp, sessionId, folderPath, folderUrl)
-        : { folderId: extractDriveId(startUrl).id, folderUrl: startUrl, folderName: null };
-
-      if (dest.folderId) {
-        await waitForDriveFolderActive(cdp, sessionId, {
-          folderId: dest.folderId,
-          folderName: dest.folderName,
-        });
-      }
-
-      // Intercept OS file chooser completely via CDP so zero Windows file dialog ever pops up!
-      await cdp.call("Page.enable", {}, sessionId);
-      await cdp.call("DOM.enable", {}, sessionId);
-      await cdp.call("Page.setInterceptFileChooserDialog", { enabled: true }, sessionId);
-
-      let chooserResolve;
-      let chooserTimer = null;
-      const chooserPromise = new Promise((resolve, reject) => {
-        chooserTimer = setTimeout(() => reject(new BridgeError("DRIVE_CHOOSER_TIMEOUT", "File chooser event did not fire")), 15000);
-        chooserResolve = (params) => {
-          clearTimeout(chooserTimer);
-          chooserTimer = null;
-          resolve(params);
-        };
-      });
-      // Prevent UnhandledPromiseRejection crashing MCP server if openNewMenu/click throws before await
-      chooserPromise.catch(() => {});
-      const offChooser = cdp.on("Page.fileChooserOpened", (params, sid) => {
-        if (sid === sessionId) chooserResolve(params);
-      });
-
+  const lockWaitMs = Math.max(5000, resolveDriveUploadWaitBudget(timeoutMs, deadlineAtMs) || 15000);
+  return withBridgeLock(
+    "chrome-bridge",
+    { surface: "gdrive-web", action: "upload" },
+    async () => {
+      await waitForSurfacePacing("gdrive-web", 1500);
+      const cdp = await CdpClient.acquire();
       try {
-        await openNewMenu(cdp, sessionId);
-        const clickedUpload = await cdp.clickElement(
-          sessionId,
-          `[...document.querySelectorAll('[role="menuitem"], [role="option"]')].find((el) => el.getBoundingClientRect().width > 0 && /\\u4e0a\\u4f20\\u6587\\u4ef6(?!\\u5939)|File upload/i.test((el.textContent || '').trim()))`
-        );
-        if (!clickedUpload) {
-          throw new BridgeError("DRIVE_UPLOAD_MENU_FAILED", "Could not click '上传文件 / File upload' menu item");
+        const startUrl = folderUrl || DRIVE_MY_DRIVE;
+        const { sessionId } = await cdp.openWorkerTab(startUrl);
+        await waitForDriveReady(cdp, sessionId);
+        await cdp.assertNoRecaptchaOrBlock(sessionId);
+
+        const dest = effectiveFolderPath
+          ? await ensureFolderPathOnDriveWeb(cdp, sessionId, effectiveFolderPath, folderUrl)
+          : { folderId: extractDriveId(startUrl).id, folderUrl: startUrl, folderName: null };
+
+        if (dest.folderId) {
+          await waitForDriveFolderActive(cdp, sessionId, {
+            folderId: dest.folderId,
+            folderName: dest.folderName,
+          });
         }
 
-        const chooser = await chooserPromise;
-        await cdp.call(
-          "DOM.setFileInputFiles",
-          { backendNodeId: chooser.backendNodeId, files: absFiles },
-          sessionId
-        );
-      } finally {
-        if (chooserTimer) clearTimeout(chooserTimer);
-        offChooser();
-        await cdp.call("Page.setInterceptFileChooserDialog", { enabled: false }, sessionId).catch(() => {});
-      }
+        // Intercept OS file chooser completely via CDP so zero Windows file dialog ever pops up!
+        // Retry once on DRIVE_CHOOSER_TIMEOUT (background collapsed tabs can drop menu focus on first click).
+        await cdp.call("Page.enable", {}, sessionId);
+        await cdp.call("DOM.enable", {}, sessionId);
+        for (let chooserAttempt = 0; chooserAttempt < 2; chooserAttempt++) {
+          const remainingForChooser = resolveDriveUploadWaitBudget(timeoutMs, deadlineAtMs);
+          if (deadlineAtMs && remainingForChooser < 3000) {
+            throw new BridgeError("DRIVE_UPLOAD_TIMEOUT", "Sync wait budget exhausted before opening Drive file chooser", {
+              folderId: dest.folderId,
+              folderUrl: dest.folderUrl,
+              folderPath: effectiveFolderPath,
+              expectedNames: absFiles.map((f) => path.basename(f)),
+              uploaded: [],
+              remaining: absFiles.map((f) => path.basename(f)),
+            });
+          }
+          const chooserTimeoutMs = deadlineAtMs
+            ? Math.min(chooserAttempt === 0 ? 15000 : 20000, Math.max(3000, remainingForChooser))
+            : chooserAttempt === 0
+              ? 15000
+              : 20000;
 
-      // If Drive asks "替换现有文件 / Replace existing file", click Keep/Replace automatically (prefer Replace so folder stays clean)
-      const expectedNames = absFiles.map((f) => path.basename(f));
-      const deadline = Date.now() + timeoutMs;
-      let matchedItems = [];
+          await cdp.call("Page.setInterceptFileChooserDialog", { enabled: true }, sessionId);
 
-      while (Date.now() < deadline) {
-        await sleep(1200);
-        await cdp.evalJs(
-          sessionId,
-          `(() => {
-            const vis = (e) => e && e.getBoundingClientRect().width > 0;
-            const dlgs = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"]')].filter(vis);
-            const dlg = dlgs.find((d) => /\\u4e0a\\u4f20\\u9009\\u9879|\\u66ff\\u6362\\u5df2\\u6709\\u6587\\u4ef6|Upload options|Replace existing/i.test(d.innerText || '')) || dlgs[dlgs.length - 1];
-            if (!dlg) return;
-            const replaceRadio = [...dlg.querySelectorAll('[role="radio"], input[type="radio"], label')].find((el) =>
-              vis(el) && /\\u66ff\\u6362|Replace/i.test((el.innerText || el.getAttribute('aria-label') || '').trim())
+          let chooserResolve;
+          let chooserTimer = null;
+          const chooserPromise = new Promise((resolve, reject) => {
+            chooserTimer = setTimeout(
+              () => reject(new BridgeError("DRIVE_CHOOSER_TIMEOUT", "File chooser event did not fire")),
+              chooserTimeoutMs
             );
-            replaceRadio?.click();
-            const uploadBtn = [...dlg.querySelectorAll('button')].find((b) =>
-              vis(b) && /^(\\u4e0a\\u4f20|Upload)$/i.test((b.innerText || b.textContent || '').trim())
+            chooserResolve = (params) => {
+              clearTimeout(chooserTimer);
+              chooserTimer = null;
+              resolve(params);
+            };
+          });
+          // Prevent UnhandledPromiseRejection crashing MCP server if openNewMenu/click throws before await
+          chooserPromise.catch(() => {});
+          const offChooser = cdp.on("Page.fileChooserOpened", (params, sid) => {
+            if (sid === sessionId) chooserResolve(params);
+          });
+
+          try {
+            await openNewMenu(cdp, sessionId);
+            const clickedUpload = await cdp.clickElement(
+              sessionId,
+              `[...document.querySelectorAll('[role="menuitem"], [role="option"]')].find((el) => el.getBoundingClientRect().width > 0 && /\\u4e0a\\u4f20\\u6587\\u4ef6(?!\\u5939)|File upload/i.test((el.textContent || '').trim()))`
             );
-            uploadBtn?.click();
-          })()`
-        ).catch(() => {});
-
-        const items = await readDriveItems(cdp, sessionId);
-        matchedItems = expectedNames.map((name) => {
-          const found = items.find((it) => it.name.includes(name) || it.rawText.includes(name));
-          return found ? { file: name, fileId: found.id, url: `https://drive.google.com/file/d/${found.id}/view` } : null;
-        }).filter(Boolean);
-
-        // If Drive completed upload in the upload tray (e.g. "版本 N" / "已完成 1 项上传") before refreshing an empty folder grid, reload once to get committed [data-id]
-        if (matchedItems.length < expectedNames.length) {
-          const trayDone = await cdp.evalJs(
-            sessionId,
-            `(() => {
-              const visText = (document.body?.innerText || '');
-              return /\\u5df2\\u5b8c\\u6210\\s*\\d+\\s*\\u9879\\u4e0a\\u4f20|\\d+\\s+uploads?\\s+complete|\\u4fdd\\u5b58\\u4e3a\\u5355\\u72ec\\u6587\\u4ef6|Keep as separate file/i.test(visText);
-            })()`
-          ).catch(() => false);
-          if (trayDone) {
-            await cdp.navigateTab(sessionId, dest.folderUrl);
-            if (dest.folderId) {
-              await waitForDriveFolderActive(cdp, sessionId, { folderId: dest.folderId, folderName: dest.folderName });
-            } else {
-              await waitForDriveReady(cdp, sessionId);
+            if (!clickedUpload) {
+              throw new BridgeError("DRIVE_UPLOAD_MENU_FAILED", "Could not click '上传文件 / File upload' menu item");
             }
-            const refreshed = await readDriveItems(cdp, sessionId);
-            matchedItems = expectedNames.map((name) => {
-              const found = refreshed.find((it) => it.name.includes(name) || it.rawText.includes(name));
-              return found ? { file: name, fileId: found.id, url: `https://drive.google.com/file/d/${found.id}/view` } : null;
-            }).filter(Boolean);
+
+            const chooser = await chooserPromise;
+            await cdp.call(
+              "DOM.setFileInputFiles",
+              { backendNodeId: chooser.backendNodeId, files: absFiles },
+              sessionId
+            );
+            break;
+          } catch (err) {
+            if (err?.code === "DRIVE_CHOOSER_TIMEOUT" && chooserAttempt === 0) {
+              await cdp.call("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 }, sessionId).catch(() => {});
+              await cdp.call("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 }, sessionId).catch(() => {});
+              await sleep(500);
+              continue;
+            }
+            throw err;
+          } finally {
+            if (chooserTimer) clearTimeout(chooserTimer);
+            offChooser();
+            await cdp.call("Page.setInterceptFileChooserDialog", { enabled: false }, sessionId).catch(() => {});
           }
         }
 
-        // Only finish once every uploaded file has a real committed [data-id] row in the Drive folder grid
-        if (matchedItems.length === expectedNames.length) {
-          await sleep(1000);
-          break;
-        }
-      }
-      if (matchedItems.length < expectedNames.length) {
-        throw new BridgeError("DRIVE_UPLOAD_INCOMPLETE", `Uploaded ${matchedItems.length}/${expectedNames.length} file(s) before timeout (${timeoutMs}ms)`, {
-          folderUrl: dest.folderUrl,
-          expectedNames,
-          matchedItems,
-        });
-      }
+        // If Drive asks "替换现有文件 / Replace existing file", click Keep/Replace automatically (prefer Replace so folder stays clean)
+        const expectedNames = absFiles.map((f) => path.basename(f));
+        const waitBudgetMs = resolveDriveUploadWaitBudget(timeoutMs, deadlineAtMs);
+        const deadline = Date.now() + waitBudgetMs;
+        let matchedItems = [];
 
-      await recordSurfaceAction("gdrive-web");
-      return {
-        ok: true,
-        channel: "drive-web",
-        folderPath,
-        folderId: dest.folderId,
-        folderUrl: dest.folderUrl,
-        requestedFiles: expectedNames,
-        uploaded: matchedItems,
-      };
-    } finally {
-      await cdp.release();
-    }
-  });
+        while (Date.now() < deadline) {
+          await sleep(1200);
+          await cdp.evalJs(
+            sessionId,
+            `(() => {
+              const vis = (e) => e && e.getBoundingClientRect().width > 0;
+              const dlgs = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"]')].filter(vis);
+              const dlg = dlgs.find((d) => /\\u4e0a\\u4f20\\u9009\\u9879|\\u66ff\\u6362\\u5df2\\u6709\\u6587\\u4ef6|Upload options|Replace existing/i.test(d.innerText || '')) || dlgs[dlgs.length - 1];
+              if (!dlg) return;
+              const replaceRadio = [...dlg.querySelectorAll('[role="radio"], input[type="radio"], label')].find((el) =>
+                vis(el) && /\\u66ff\\u6362|Replace/i.test((el.innerText || el.getAttribute('aria-label') || '').trim())
+              );
+              replaceRadio?.click();
+              const uploadBtn = [...dlg.querySelectorAll('button')].find((b) =>
+                vis(b) && /^(\\u4e0a\\u4f20|Upload)$/i.test((b.innerText || b.textContent || '').trim())
+              );
+              uploadBtn?.click();
+            })()`
+          ).catch(() => {});
+
+          const items = await readDriveItems(cdp, sessionId);
+          matchedItems = matchDriveUploadedItems(items, expectedNames);
+
+          // If Drive completed upload in the upload tray (e.g. "版本 N" / "已完成 1 项上传") before refreshing an empty folder grid, reload once to get committed [data-id]
+          if (matchedItems.length < expectedNames.length) {
+            const trayDone = await cdp.evalJs(
+              sessionId,
+              `(() => {
+                const visText = (document.body?.innerText || '');
+                return /\\u5df2\\u5b8c\\u6210\\s*\\d+\\s*\\u9879\\u4e0a\\u4f20|\\d+\\s+uploads?\\s+complete|\\u4fdd\\u5b58\\u4e3a\\u5355\\u72ec\\u6587\\u4ef6|Keep as separate file/i.test(visText);
+              })()`
+            ).catch(() => false);
+            if (trayDone) {
+              await cdp.navigateTab(sessionId, dest.folderUrl);
+              if (dest.folderId) {
+                await waitForDriveFolderActive(cdp, sessionId, { folderId: dest.folderId, folderName: dest.folderName });
+              } else {
+                await waitForDriveReady(cdp, sessionId);
+              }
+              const refreshed = await readDriveItems(cdp, sessionId);
+              matchedItems = matchDriveUploadedItems(refreshed, expectedNames);
+            }
+          }
+
+          // Only finish once every uploaded file has a real committed [data-id] row in the Drive folder grid
+          if (matchedItems.length === expectedNames.length) {
+            await sleep(1000);
+            break;
+          }
+        }
+        if (matchedItems.length < expectedNames.length) {
+          const matchedSet = new Set(matchedItems.map((m) => m.file));
+          const remaining = expectedNames.filter((n) => !matchedSet.has(n));
+          throw new BridgeError("DRIVE_UPLOAD_INCOMPLETE", `Uploaded ${matchedItems.length}/${expectedNames.length} file(s) before timeout (${Math.round(waitBudgetMs)}ms)`, {
+            folderId: dest.folderId,
+            folderUrl: dest.folderUrl,
+            folderPath: effectiveFolderPath,
+            expectedNames,
+            uploaded: matchedItems,
+            matchedItems,
+            remaining,
+          });
+        }
+
+        await recordSurfaceAction("gdrive-web");
+        return {
+          ok: true,
+          channel: "drive-web",
+          folderPath: effectiveFolderPath,
+          folderId: dest.folderId,
+          folderUrl: dest.folderUrl,
+          requestedFiles: expectedNames,
+          uploaded: matchedItems,
+        };
+      } finally {
+        await cdp.release();
+      }
+    },
+    { waitTimeoutMs: lockWaitMs }
+  );
 }
 
 /**

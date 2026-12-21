@@ -10,7 +10,7 @@ import { promisify } from "node:util";
 import { applyChangesToRepo, extractZipBuffer } from "../src/lib/apply.mjs";
 import { FLOW_QUICK_TOOLS, flowExportAsset, flowGenerateImage, flowGenerateVideo, flowRunQuickTool } from "../src/drivers/flow.mjs";
 import { buildProducerInstruction, flowMusicDownloadExisting, flowMusicGenerate, validateFlowMusicClipUrl } from "../src/drivers/flowmusic.mjs";
-import { uploadFilesToDriveWeb } from "../src/drivers/gdrive-web.mjs";
+import { matchDriveUploadedItems, resolveDriveUploadWaitBudget, resolveEffectiveDriveFolderPath, uploadFilesToDriveWeb } from "../src/drivers/gdrive-web.mjs";
 import { resolveGdriveInvocation, syncPackedFilesToGdrive } from "../src/lib/pack.mjs";
 import {
   assertSafeCmdArgs,
@@ -31,6 +31,8 @@ import {
   buildRecoveryGuide,
   buildWaitCommandHint,
   computeNextWaitMs,
+  computeRemainingWaitMs,
+  confirmCancelDeepResearchJsExpr,
   confirmGeminiTaskCard,
   dismissWellbeingDialogJsExpr,
   extractImmersiveReportJsFn,
@@ -39,10 +41,14 @@ import {
   findGeneratedFilesJsFn,
   findPageErrorBannerJsExpr,
   findRateLimitBannerJsExpr,
+  findSendButtonJsExpr,
   findStopButtonJsExpr,
   isDeepResearchActiveText,
+  isDeepResearchChartPhaseText,
   isDeepResearchCompletedText,
   isDeepResearchRateLimitBanner,
+  isModelErrorResponse,
+  isModelRefusalResponse,
   isPageErrorMessage,
   isRateLimitMessage,
   normalizeGeminiModel,
@@ -50,17 +56,20 @@ import {
   parseRateLimitResetTime,
   queryModelResponsesJsExpr,
   resolveAutoApprove,
+  resolveMaxConcurrentTasks,
   resolveNewChatPacingMs,
+  resolveTaskConcurrencyWarnAt,
   runGeminiBatch,
   runGeminiWeb,
   selectGeminiModelAndThinking,
+  submitPromptOnly,
   waitForGeminiSession,
   waitForGeminiSessions,
   waitForPromptResult,
   waitStatusExitCode,
 } from "../src/drivers/gemini-web.mjs";
 import { STUDIO_ARTIFACT_TYPES, generateNotebookStudioArtifacts } from "../src/drivers/notebook.mjs";
-import { CdpClient, getDevToolsActivePortCandidates, readChromeWsUrl, resolveDevToolsActivePortPath, resolveIdleTabTtlMs, resolveMaxPoolTabs, resolvePersistCdp, resolveWindowMode, sanitizeDownloadFilename } from "../src/lib/cdp.mjs";
+import { CdpClient, GWB_MAIN_IDLE_URL, GWB_MAIN_TAB_MARKER_PREFIX, getDevToolsActivePortCandidates, MAIN_IDLE_KEEP_SLOTS, readChromeWsUrl, resolveDevToolsActivePortPath, resolveIdleTabTtlMs, resolveMaxPoolTabs, resolvePersistCdp, resolveWindowMode, sanitizeDownloadFilename } from "../src/lib/cdp.mjs";
 import {
   HEALTHY_WORKER_NORMAL_BOUNDS,
   isGhostBoundsSafe,
@@ -71,16 +80,19 @@ import {
   isWorkerRestoredBoundsAbnormal,
   validateWinHwndInput,
 } from "../src/lib/win-ghost.mjs";
-import { connectDaemonTransport, createDaemonServer, getDaemonStatus, redactWsUrl, stopDaemon } from "../src/lib/daemon.mjs";
+import { connectDaemonTransport, createDaemonServer, getDaemonStatus, readDaemonVersion, redactWsUrl, stopDaemon } from "../src/lib/daemon.mjs";
+import { capMcpWaitArgs, DEFAULT_MCP_MAX_SYNC_WAIT_MS, withMcpTimeoutHandoff } from "../src/lib/mcp-wait.mjs";
 import { isNodeVersionSupported, redactWsUrlsInText, runDoctor } from "../src/lib/doctor.mjs";
 import { withBridgeLock } from "../src/lib/lock.mjs";
 import { buildZipBuffer, packRepository } from "../src/lib/pack.mjs";
 import { asPathList, parseArgs, resolvePromptOption } from "../src/lib/cli-args.mjs";
-import { clearSurfaceCooldown, deleteSession, getSession, getSurfaceCooldown, listSessions, loadConfigSync, setSurfaceCooldown, unsetConfigKey, updateConfig, upsertSession } from "../src/lib/state.mjs";
+import { clearSurfaceCooldown, deleteSession, getSession, getSurfaceCooldown, listSessions, loadConfigSync, pruneBareGeminiSessions, setSurfaceCooldown, unsetConfigKey, updateConfig, upsertSession } from "../src/lib/state.mjs";
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
+// Isolate unit tests from the operator's personal ~/.google-web-bridge/config.json windowMode preference.
+process.env.GWB_WINDOW_MODE = "worker";
 
 test("lock serializes concurrent callers cleanly", async () => {
   const order = [];
@@ -2226,7 +2238,7 @@ test("pruneIdleWorkerTabs closes only idle non-busy pooled tabs, preserves activ
     { targetId: "T3", url: "https://gemini.google.com/app/3", title: "Fresh" },
     { targetId: "T_PERSONAL", url: "https://example.com", title: "User Personal Tab" },
   ];
-  fakeCdp._isWorkerTabBusy = async (tid) => tid === "T2";
+  fakeCdp._probeTabBusyState = async (tid) => (tid === "T2" ? "busy" : "idle");
   fakeCdp.closeTab = async (tid) => { closedIds.push(tid); };
 
   const nowMs = 60 * 60 * 1000;
@@ -2259,7 +2271,7 @@ test("pruneIdleWorkerTabs closes only idle non-busy pooled tabs, preserves activ
 
   // 4) Once busy T2 finishes too and anchor exists, pruneIdleWorkerTabs(allIdle) closes the empty worker window cleanly
   savedState.anchorTargetId = "T_ANCHOR";
-  fakeCdp._isWorkerTabBusy = async () => false;
+  fakeCdp._probeTabBusyState = async () => "idle";
   fakeCdp.listPages = async () => [
     { targetId: "T_ANCHOR", url: "about:blank#gwb-anchor", title: "GWB Worker (Background AI)" },
     { targetId: "T2", url: "https://gemini.google.com/app/2", title: "Old Busy Now Done" },
@@ -3847,6 +3859,7 @@ test("v1.2.3 field fixes: continuing submit_failed, wait=true fast submit_failed
     maxPollMs: 60000,
     timeoutMs: 3600000, // 60 min
     stallTimeoutMs: 900000,
+    drHardStallMs: 0,
     onProgress: (ev) => {
       if (ev.state === "reloading_stalled_tab") drEvents.push(ev);
     },
@@ -3880,4 +3893,821 @@ test("v1.2.3 field fixes: continuing submit_failed, wait=true fast submit_failed
     ["1/3", "2/3", "3/3"]
   );
   assert.ok(drEvents[0].elapsedSec >= 600, `expected first DR reload >= 600s, got ${drEvents[0].elapsedSec}s`);
+});
+
+test("model error response detection catches standalone 'Gemini 目前无法回答' and relaxes subagent reload cadence", async () => {
+  // 1) Pattern matching: exact standalone error replies match; prose/long text/rate limits do not
+  assert.equal(isPageErrorMessage("Gemini 目前无法回答。请稍后重试。"), true);
+  assert.equal(isPageErrorMessage("暂时无法回答，请稍后再试"), true);
+  assert.equal(isPageErrorMessage("Gemini can't answer this right now. Please try again later."), true);
+
+  assert.equal(isModelErrorResponse("Gemini 目前无法回答。请稍后重试。"), true);
+  assert.equal(isModelErrorResponse("目前无法回答。"), true);
+  assert.equal(isModelErrorResponse("Gemini 暂时无法回答。请稍后再试"), true);
+  assert.equal(isModelErrorResponse("Gemini can't answer this right now. Please try again later."), true);
+  assert.equal(isModelErrorResponse("Something went wrong. Please try again."), true);
+  assert.equal(isModelErrorResponse("出了点问题，请稍后重试"), true);
+  assert.equal(isModelErrorResponse("分析完成：当并发过高时日志偶尔出现“Gemini 目前无法回答。请稍后重试。”，建议拆分压缩包。"), false);
+  assert.equal(isModelErrorResponse("You reached your usage limit"), false);
+  assert.equal(isModelErrorResponse("x".repeat(121)), false);
+
+  // 2) waitForGeminiSession classifies standalone bubble error as page_error (exit 4) instead of fake completed (exit 0)
+  let retryCalls = 0;
+  const errWait = await waitForGeminiSession({
+    sessionKey: "model-err-1",
+    pollMs: 10,
+    maxPollMs: 10,
+    maxPageErrorRetries: 1,
+    deps: {
+      nowFn: () => 0,
+      sleepFn: async () => {},
+      pollFn: async () => ({
+        ok: true,
+        url: "https://gemini.google.com/app/me1",
+        respCount: 2,
+        isStreaming: false,
+        pageErrorBanner: null,
+        responseChars: 20,
+        responseText: "Gemini 目前无法回答。请稍后重试。",
+        subagents: { count: 1, running: false, latestIsDispatch: false },
+        confirmationCards: [],
+      }),
+      retryFn: async () => {
+        retryCalls++;
+        return { ok: true, retried: false, reason: "Retry button not visible" };
+      },
+      notifyFn: async () => ({ ok: true }),
+    },
+  });
+  assert.equal(errWait.status, "page_error");
+  assert.equal(errWait.exitCode, 4);
+  assert.equal(retryCalls, 1);
+  assert.equal(errWait.pageErrorBanner, "Gemini 目前无法回答。请稍后重试。");
+  assert.match(errWait.note, /fresh Task thread/);
+
+  // 3) If Retry succeeds on standalone error bubble, waitForGeminiSession recovers and returns completed
+  let pollStep = 0;
+  let clockRecover = 0;
+  const recovered = await waitForGeminiSession({
+    sessionKey: "model-err-recover",
+    pollMs: 10,
+    maxPollMs: 10,
+    stablePolls: 2,
+    maxPageErrorRetries: 1,
+    deps: {
+      nowFn: () => clockRecover,
+      sleepFn: async (ms) => {
+        clockRecover += ms;
+      },
+      pollFn: async () => {
+        pollStep++;
+        if (pollStep === 1) {
+          return {
+            ok: true,
+            url: "https://gemini.google.com/app/me2",
+            respCount: 2,
+            isStreaming: false,
+            pageErrorBanner: null,
+            responseChars: 20,
+            responseText: "Gemini 目前无法回答。请稍后重试。",
+            subagents: { count: 0, running: false, latestIsDispatch: false },
+            confirmationCards: [],
+          };
+        }
+        return {
+          ok: true,
+          url: "https://gemini.google.com/app/me2",
+          respCount: 2,
+          isStreaming: false,
+          pageErrorBanner: null,
+          responseChars: 34,
+          responseText: "Completed full analysis after retry",
+          subagents: { count: 0, running: false, latestIsDispatch: false },
+          confirmationCards: [],
+        };
+      },
+      retryFn: async () => ({ ok: true, retried: true, label: "重试" }),
+    },
+  });
+  assert.equal(recovered.status, "completed");
+  assert.equal(recovered.pageErrorRetries, 1);
+  assert.equal(recovered.responseText, "Completed full analysis after retry");
+
+  // 4) waitForPromptResult (wait=true) also classifies standalone bubble error as page_error
+  let promptPolls = 0;
+  const fakePromptCdp = {
+    assertNoRecaptchaOrBlock: async () => {},
+    evalJs: async () => {
+      promptPolls++;
+      return {
+        url: "https://gemini.google.com/app/me3",
+        respCount: 1,
+        userQueryCount: 1,
+        editorHasText: false,
+        stopVisible: false,
+        turnStatus: "settled",
+        rateLimitBanner: null,
+        pageErrorBanner: null,
+        rawCards: [],
+        subagents: { count: 0, running: false, latestIsDispatch: false, rows: [], waitingBanner: null },
+        generatedFiles: [],
+        hasDeepResearchPlanConfirm: false,
+        hasCollapsedReportCard: false,
+        mcLen: 20,
+        mc: "Gemini 目前无法回答。请稍后重试。",
+      };
+    },
+  };
+  const promptErr = await waitForPromptResult(fakePromptCdp, "sid-me3", 0, {
+    wait: true,
+    isContinuing: false,
+    beforeUserQueryCount: 0,
+    pollMs: 10,
+    timeoutMs: 200,
+  });
+  assert.equal(promptErr.status, "page_error");
+  assert.equal(promptErr.pageErrorBanner, "Gemini 目前无法回答。请稍后重试。");
+  assert.equal(promptPolls, 1);
+
+  // 5) Active Task subagents use calmer 10-min early reload cadence (no premature 240s reload storm)
+  let saClock = 0;
+  const saReloadTimes = [];
+  const saRes = await waitForGeminiSession({
+    sessionKey: "subagent-calm-reload",
+    pollMs: 15000,
+    maxPollMs: 30000,
+    timeoutMs: 750000, // 12.5 min
+    stallTimeoutMs: 900000, // 15 min
+    onProgress: (ev) => {
+      if (ev.state === "reloading_stalled_tab") saReloadTimes.push(ev.elapsedSec);
+    },
+    deps: {
+      nowFn: () => saClock,
+      sleepFn: async (ms) => {
+        saClock += ms;
+      },
+      pollFn: async () => ({
+        ok: true,
+        url: "https://gemini.google.com/app/sa-calm",
+        respCount: 1,
+        isStreaming: true,
+        pageErrorBanner: null,
+        activityHash: "sa-static",
+        responseChars: 0,
+        responseText: "",
+        subagents: { count: 4, running: true, latestIsDispatch: true },
+        confirmationCards: [],
+      }),
+      reloadFn: async () => ({ ok: true, reloaded: true }),
+    },
+  });
+  assert.equal(saRes.status, "timeout");
+  assert.equal(saReloadTimes.length, 1);
+  assert.ok(saReloadTimes[0] >= 600, `expected first subagent reload >= 600s, got ${saReloadTimes[0]}s`);
+});
+
+test("regression hardening: submitPromptOnly retries on checkSubmitted CDP error, shared findSendButtonJsExpr excludes sidenav/stop-icon, MCP timeout handoff & budget deduction, daemon version fallback", async () => {
+  // 1) submitPromptOnly: transient checkSubmitted() CDP error must NOT skip clickElement + Enter recovery retries
+  let evalCall = 0;
+  const recoveryCalls = [];
+  const fakeSubmitCdp = {
+    evalJs: async (_sid, expr) => {
+      evalCall++;
+      if (evalCall === 1) return { respCount: 0, userQueryCount: 0 };
+      if (evalCall === 2) return { ok: true, method: "button", aria: "Send" };
+      if (String(expr).includes("stillInEditor")) {
+        throw new Error("Transient CDP timeout during checkSubmitted");
+      }
+      if (String(expr).includes("ed.focus()")) {
+        recoveryCalls.push("focus");
+        return { ok: true, hasText: true };
+      }
+      return null;
+    },
+    clickElement: async (_sid, expr) => {
+      recoveryCalls.push(`click:${expr === findSendButtonJsExpr()}`);
+      return true;
+    },
+    call: async (method, params) => {
+      recoveryCalls.push(`cdp:${method}:${params?.type || ""}`);
+      return {};
+    },
+  };
+  await submitPromptOnly(fakeSubmitCdp, "sid-retry", "hello");
+  assert.equal(recoveryCalls[0], "click:true");
+  assert.ok(recoveryCalls.includes("focus"));
+  assert.ok(recoveryCalls.includes("cdp:Input.dispatchKeyEvent:rawKeyDown"));
+  assert.ok(recoveryCalls.includes("cdp:Input.dispatchKeyEvent:keyUp"));
+
+  // 2) Shared findSendButtonJsExpr excludes navigation containers and nested stop icons, and waitForPromptResult reuses it
+  const sendExpr = findSendButtonJsExpr();
+  const makeBtn = ({ w = 32, h = 32, disabled = false, ariaDisabled = null, closestMatch = null, aria = "", cls = "", hasStopIcon = false, inSendHost = false } = {}) => ({
+    disabled,
+    className: cls,
+    getBoundingClientRect: () => ({ width: w, height: h }),
+    getAttribute: (k) => (k === "aria-label" ? aria : k === "aria-disabled" ? ariaDisabled : null),
+    closest: (sel) => {
+      if (closestMatch && sel.includes(closestMatch)) return {};
+      if (inSendHost && sel === "gem-icon-button.send-button") return {};
+      return null;
+    },
+    querySelector: (sel) => (hasStopIcon && sel.includes(".stop-icon") ? {} : null),
+  });
+  const evalSendWith = (buttons) => {
+    const prevDoc = globalThis.document;
+    globalThis.document = { querySelectorAll: () => buttons };
+    try {
+      return new Function(`return (${sendExpr});`)();
+    } finally {
+      globalThis.document = prevDoc;
+    }
+  };
+  const validSend = makeBtn({ aria: "Send message", cls: "send-button" });
+  const sidenavSend = makeBtn({ aria: "Send", closestMatch: "bard-sidenav" });
+  const stopIconSend = makeBtn({ aria: "Send", cls: "send-button", hasStopIcon: true });
+  const stopLabelSend = makeBtn({ aria: "Stop response", cls: "send-button" });
+  assert.equal(evalSendWith([sidenavSend, stopIconSend, stopLabelSend, validSend]), validSend);
+  assert.equal(evalSendWith([sidenavSend, stopIconSend, stopLabelSend]), undefined);
+
+  const realDateNow = Date.now;
+  let clock = 1000;
+  let recoveredExpr = null;
+  Date.now = () => clock;
+  try {
+    const fakeWaitCdp = {
+      assertNoRecaptchaOrBlock: async () => {},
+      evalJs: async () => {
+        clock += 15000;
+        return {
+          url: "https://gemini.google.com/app",
+          respCount: 0,
+          userQueryCount: 0,
+          editorHasText: true,
+          stopVisible: false,
+          turnStatus: null,
+          rateLimitBanner: null,
+          pageErrorBanner: null,
+          rawCards: [],
+          subagents: { count: 0, running: false, latestIsDispatch: false, rows: [], waitingBanner: null },
+          generatedFiles: [],
+          hasDeepResearchPlanConfirm: false,
+          hasCollapsedReportCard: false,
+          mcLen: 0,
+          mc: "",
+        };
+      },
+      clickElement: async (_sid, expr) => {
+        recoveredExpr = expr;
+        return true;
+      },
+    };
+    const sfRes = await waitForPromptResult(fakeWaitCdp, "sid-rec-send", 0, {
+      wait: true,
+      isContinuing: false,
+      beforeUserQueryCount: 0,
+      pollMs: 1,
+      submitFailedAfterMs: 25000,
+      timeoutMs: 60000,
+    });
+    assert.equal(sfRes.status, "submit_failed");
+    assert.equal(recoveredExpr, findSendButtonJsExpr());
+  } finally {
+    Date.now = realDateNow;
+  }
+
+  // 3) capMcpWaitArgs, withMcpTimeoutHandoff, and computeRemainingWaitMs
+  const cap = capMcpWaitArgs({ wait: true, timeoutMs: 240000 }, { nowMs: 100000, env: {} });
+  assert.equal(cap.capped, true);
+  assert.equal(cap.effectiveArgs.timeoutMs, DEFAULT_MCP_MAX_SYNC_WAIT_MS);
+  assert.equal(cap.deadlineAtMs, 100000 + DEFAULT_MCP_MAX_SYNC_WAIT_MS);
+
+  const handedOff = withMcpTimeoutHandoff(cap, { status: "timeout", note: "still thinking" }, { surface: "Gemini Notebook" });
+  assert.equal(handedOff.handedOffBeforeMcpTimeout, true);
+  assert.equal(handedOff.mcpSyncWaitCapMs, DEFAULT_MCP_MAX_SYNC_WAIT_MS);
+  assert.match(handedOff.note, /Gemini Notebook/);
+  assert.match(handedOff.note, /still thinking/);
+
+  const completed = { status: "completed", responseText: "done" };
+  assert.equal(withMcpTimeoutHandoff(cap, completed), completed);
+  const uncapped = capMcpWaitArgs({ wait: false, timeoutMs: 240000 }, { env: {} });
+  assert.equal(uncapped.capped, false);
+  const timeoutUncapped = { status: "timeout" };
+  assert.equal(withMcpTimeoutHandoff(uncapped, timeoutUncapped), timeoutUncapped);
+
+  // Elapsed 40s upload deducts from 125s deadline -> 85s remaining; <5s remaining returns 0 so caller hands off immediately
+  assert.equal(DEFAULT_MCP_MAX_SYNC_WAIT_MS, 125000);
+  assert.equal(computeRemainingWaitMs(125000, 100000 + 125000, { nowMs: 100000 + 40000 }), 85000);
+  assert.equal(computeRemainingWaitMs(125000, 100000 + 125000, { nowMs: 100000 + 121000 }), 0);
+  assert.equal(computeRemainingWaitMs(125000, 100000 + 125000, { nowMs: 100000 + 140000 }), 0);
+  assert.equal(computeRemainingWaitMs(60000, 100000 + 125000, { nowMs: 100000 + 10000 }), 60000);
+  assert.equal(computeRemainingWaitMs(240000, null, { nowMs: 100000 }), 240000);
+
+  // 4) readDaemonVersion falls back to "unknown" (never hardcoded stale "1.2.3")
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "gwb-ver-"));
+  try {
+    const missingPkg = path.join(tmpDir, "missing.json");
+    assert.equal(readDaemonVersion(missingPkg), "unknown");
+    const badJsonPkg = path.join(tmpDir, "bad.json");
+    await fsp.writeFile(badJsonPkg, "{not-json", "utf8");
+    assert.equal(readDaemonVersion(badJsonPkg), "unknown");
+    const emptyVerPkg = path.join(tmpDir, "empty.json");
+    await fsp.writeFile(emptyVerPkg, JSON.stringify({ name: "x" }), "utf8");
+    assert.equal(readDaemonVersion(emptyVerPkg), "unknown");
+    const validPkg = path.join(tmpDir, "valid.json");
+    await fsp.writeFile(validPkg, JSON.stringify({ version: "9.9.9" }), "utf8");
+    assert.equal(readDaemonVersion(validPkg), "9.9.9");
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("zero-flash idle tab reuse, Enter hasText guard, and global task concurrency guard", async () => {
+  // 1) submitPromptOnly MUST NOT dispatch trusted Enter when editor no longer has text
+  let evalNoText = 0;
+  const noTextCalls = [];
+  const fakeEmptyCdp = {
+    evalJs: async (_sid, expr) => {
+      evalNoText++;
+      if (evalNoText === 1) return { respCount: 0, userQueryCount: 0 };
+      if (evalNoText === 2) return { ok: true, method: "button", aria: "Send" };
+      if (String(expr).includes("stillInEditor")) {
+        throw new Error("Transient CDP timeout");
+      }
+      if (String(expr).includes("ed.focus()")) {
+        return { ok: true, hasText: false };
+      }
+      return null;
+    },
+    clickElement: async () => {
+      noTextCalls.push("click");
+      return true;
+    },
+    call: async (method) => {
+      noTextCalls.push(`cdp:${method}`);
+      return {};
+    },
+  };
+  await submitPromptOnly(fakeEmptyCdp, "sid-no-enter", "hello");
+  assert.deepEqual(noTextCalls, ["click"]);
+
+  // 2) openWorkerTab reuses oldest idle pooled tab in-place without calling _spawnTabInsideWindow (zero window.open flash)
+  const oldTs = Date.now() - 5 * 60 * 1000;
+  let state = {
+    mode: "minimized-worker",
+    windowId: 101,
+    anchorTargetId: "anchor",
+    targetId: "anchor",
+    tabs: {
+      "gemini:busy-tab": { targetId: "t-busy", url: "https://gemini.google.com/app/b1", lastUsedAt: oldTs - 60000 },
+      "gemini:idle-old": { targetId: "t-idle", url: "https://gemini.google.com/app/i1", lastUsedAt: oldTs },
+    },
+  };
+  let spawnCalls = 0;
+  let navigatedUrl = null;
+  const fakeClient = Object.create(CdpClient.prototype);
+  fakeClient.readWorkerState = async () => structuredClone(state);
+  fakeClient.writeWorkerState = async (next) => { state = structuredClone(next); };
+  fakeClient.listPages = async () => [
+    { targetId: "anchor", url: "about:blank#gwb-anchor" },
+    { targetId: "t-busy", url: "https://gemini.google.com/app/b1" },
+    { targetId: "t-idle", url: "https://gemini.google.com/app/i1" },
+  ];
+  fakeClient._collectOwnedWorkerPages = async () => [
+    { targetId: "anchor", url: "about:blank#gwb-anchor" },
+    { targetId: "t-busy", url: "https://gemini.google.com/app/b1" },
+    { targetId: "t-idle", url: "https://gemini.google.com/app/i1" },
+  ];
+  fakeClient.call = async (method) => (method === "Browser.getWindowForTarget" ? { windowId: 101, bounds: { windowState: "minimized" } } : {});
+  fakeClient._probeTabBusyState = async (tid) => (tid === "t-busy" ? "busy" : "idle");
+  fakeClient.attachTab = async (tid) => ({ targetId: tid, sessionId: `s-${tid}` });
+  fakeClient._applyMinimizedViewport = async () => {};
+  fakeClient.navigateTab = async (_sid, u) => { navigatedUrl = u; };
+  fakeClient._spawnTabInsideWindow = async () => { spawnCalls++; throw new Error("should not spawn"); };
+
+  const reused = await fakeClient.openWorkerTab("https://gemini.google.com/app", {
+    tabKey: "gemini:new-task",
+    reuseIdleMinAgeMs: 60000,
+  });
+  assert.equal(spawnCalls, 0);
+  assert.equal(reused.reused, true);
+  assert.equal(reused.matchReason, "reusedIdleTab");
+  assert.equal(reused.reusedFromTabKey, "gemini:idle-old");
+  assert.equal(reused.targetId, "t-idle");
+  assert.equal(navigatedUrl, "https://gemini.google.com/app");
+  assert.equal(state.tabs["gemini:idle-old"], undefined);
+  assert.equal(state.tabs["gemini:new-task"]?.targetId, "t-idle");
+  assert.equal(state.tabs["gemini:busy-tab"]?.targetId, "t-busy");
+
+  // 3) countActiveHeavyGeminiJobs separates Task vs Deep Research vs plain Chat; countActiveGeminiTasks stays backward compatible
+  state.tabs["gemini:chat-busy"] = { targetId: "t-chat", url: "https://gemini.google.com/app/c1", lastUsedAt: Date.now() };
+  state.tabs["gemini:dr-busy"] = { targetId: "t-dr", url: "https://gemini.google.com/app/d1", lastUsedAt: Date.now() };
+  fakeClient.listPages = async () => [
+    { targetId: "anchor", url: "about:blank#gwb-anchor" },
+    { targetId: "t-busy", url: "https://gemini.google.com/app/b1" },
+    { targetId: "t-idle", url: "https://gemini.google.com/app/i1" },
+    { targetId: "t-chat", url: "https://gemini.google.com/app/c1" },
+    { targetId: "t-dr", url: "https://gemini.google.com/app/d1" },
+  ];
+  fakeClient._probeTabBusyState = async (tid) => (tid === "t-busy" || tid === "t-chat" || tid === "t-dr" ? "busy" : "idle");
+  const active = await fakeClient.countActiveGeminiTasks({
+    excludeTabKey: "gemini:new-task",
+    taskSessionKeys: new Set(["busy-tab", "new-task"]),
+  });
+  assert.equal(active.count, 1);
+  assert.equal(active.taskCount, 1);
+  assert.equal(active.drCount, 0);
+  assert.equal(active.items[0].sessionKey, "busy-tab");
+
+  const activeHeavy = await fakeClient.countActiveHeavyGeminiJobs({
+    excludeTabKey: "gemini:new-task",
+    taskSessionKeys: new Set(["busy-tab", "new-task"]),
+    drSessionKeys: new Set(["dr-busy"]),
+  });
+  assert.equal(activeHeavy.count, 2);
+  assert.equal(activeHeavy.taskCount, 1);
+  assert.equal(activeHeavy.drCount, 1);
+  assert.deepEqual(
+    activeHeavy.items.map((it) => `${it.sessionKey}:${it.kind}`).sort(),
+    ["busy-tab:task", "dr-busy:deep_research"]
+  );
+
+  // 4) Default concurrency resolvers (warn=3, max=4) + config/env/0 overrides
+  assert.equal(resolveTaskConcurrencyWarnAt(undefined, { env: {}, config: {} }), 3);
+  assert.equal(resolveMaxConcurrentTasks(undefined, { env: {}, config: {} }), 4);
+  assert.equal(resolveMaxConcurrentTasks(undefined, { env: {}, config: { maxConcurrentTasks: 0 } }), 0);
+  assert.equal(resolveMaxConcurrentTasks(undefined, { env: { GWB_MAX_CONCURRENT_TASKS: "2" }, config: { maxConcurrentTasks: 6 } }), 2);
+});
+
+test("Scheme A main-tabs pooling, fail-closed unknown probe, Canvas Markdown tables, DR hard/chart stall, and bare session prune", async () => {
+  // 1) _probeTabBusyState returns "unknown" on CDP error; _isWorkerTabBusy fails closed; countActiveHeavyGeminiJobs counts uncertain
+  const probeClient = Object.create(CdpClient.prototype);
+  probeClient.attachedSessions = new Map();
+  let detached = 0;
+  probeClient.call = async (method) => {
+    if (method === "Target.attachToTarget") return { sessionId: "temp-s" };
+    if (method === "Target.detachFromTarget") { detached++; return {}; }
+    throw new Error("boom");
+  };
+  probeClient.evalJs = async () => { throw new Error("CDP timeout 3500ms"); };
+  assert.equal(await probeClient._probeTabBusyState("t1"), "unknown");
+  assert.equal(detached, 1);
+  assert.equal(await probeClient._isWorkerTabBusy("t1"), true);
+  assert.equal(await probeClient._isWorkerTabBusy("t1", { failClosed: false }), false);
+
+  probeClient.readWorkerState = async () => ({
+    mode: "main-tabs",
+    tabs: { "gemini:u-task": { targetId: "t-u", url: "https://gemini.google.com/app/u1", lastUsedAt: Date.now() } },
+  });
+  probeClient.listPages = async () => [{ targetId: "t-u", url: "https://gemini.google.com/app/u1" }];
+  const unkActive = await probeClient.countActiveHeavyGeminiJobs({ taskSessionKeys: new Set(["u-task"]) });
+  assert.equal(unkActive.count, 1);
+  assert.equal(unkActive.unknownCount, 1);
+  assert.equal(unkActive.items[0].uncertain, true);
+
+  // 2) _openMainPooledTab uses #gwb-tab-* marker with background:true, reuses blank slots, never closes main window, resets idle to about:blank#gwb-idle
+  let mainState = null;
+  let createdTabs = [];
+  let navigated = [];
+  let closedTabs = [];
+  const mainPages = [];
+  const mainClient = Object.create(CdpClient.prototype);
+  mainClient.attachedSessions = new Map();
+  mainClient.readWorkerState = async () => (mainState ? structuredClone(mainState) : null);
+  mainClient.writeWorkerState = async (next) => { mainState = next ? structuredClone(next) : null; };
+  mainClient.listPages = async () => mainPages.map((p) => ({ ...p }));
+  mainClient.createTab = async (u, opts) => {
+    const id = `mt-${createdTabs.length + 1}`;
+    createdTabs.push({ id, url: u, opts });
+    mainPages.push({ targetId: id, url: u });
+    return { targetId: id, sessionId: `ms-${id}` };
+  };
+  mainClient.attachTab = async (tid) => ({ targetId: tid, sessionId: `ms-${tid}` });
+  mainClient.navigateTab = async (sid, u) => {
+    navigated.push({ sid, u });
+    const tid = sid.replace(/^ms-/, "");
+    const p = mainPages.find((x) => x.targetId === tid);
+    if (p) p.url = u;
+  };
+  mainClient.closeTab = async (tid) => { closedTabs.push(tid); };
+  mainClient._probeTabBusyState = async (tid) => (tid === "mt-1" ? "unknown" : "idle");
+
+  const first = await mainClient._openMainPooledTab("https://gemini.google.com/app", { tabKey: "gemini:s1", settleMs: 0 });
+  assert.equal(first.matchReason, "spawnedMain");
+  assert.equal(createdTabs[0].opts.background, true);
+  assert.ok(createdTabs[0].url.startsWith(GWB_MAIN_TAB_MARKER_PREFIX));
+  assert.equal(mainState.mode, "main-tabs");
+
+  // closeWorkerWindow MUST refuse to close user's main Chrome window
+  const closeRes = await mainClient.closeWorkerWindow();
+  assert.equal(closeRes.closed, false);
+  assert.equal(closeRes.mode, "main-tabs");
+  assert.equal(closedTabs.length, 0);
+
+  // Unknown-state tab mt-1 must NOT be overwritten; spawning s2 opens mt-2 cleanly
+  mainState.tabs["gemini:s1"].lastUsedAt = Date.now() - 10 * 60 * 1000;
+  const second = await mainClient._openMainPooledTab("https://gemini.google.com/app", { tabKey: "gemini:s2", settleMs: 0 });
+  assert.equal(second.matchReason, "spawnedMain");
+  assert.equal(second.targetId, "mt-2");
+
+  // pruneIdleWorkerTabs resets idle main-tabs (within MAIN_IDLE_KEEP_SLOTS) to about:blank#gwb-idle instead of closing, skips unknown mt-1
+  mainState.tabs["gemini:s1"].lastUsedAt = Date.now() - 60 * 60 * 1000;
+  mainState.tabs["gemini:s2"].lastUsedAt = Date.now() - 60 * 60 * 1000;
+  const pruneRes = await mainClient.pruneIdleWorkerTabs({ idleMs: 30 * 60 * 1000 });
+  assert.equal(MAIN_IDLE_KEEP_SLOTS, 6);
+  assert.equal(pruneRes.closedCount, 0);
+  assert.equal(pruneRes.resetCount, 1);
+  assert.equal(mainPages.find((p) => p.targetId === "mt-2")?.url, GWB_MAIN_IDLE_URL);
+  assert.equal(pruneRes.kept.find((k) => k.tabKey === "gemini:s1")?.reason, "busy_probe_unknown");
+
+  // Blank slot is immediately reused before spawning a 3rd tab
+  const third = await mainClient._openMainPooledTab("https://gemini.google.com/app", { tabKey: "gemini:s3", settleMs: 0 });
+  assert.equal(third.matchReason, "reusedBlankSlot");
+  assert.equal(third.targetId, "mt-2");
+
+  // 3) extractImmersiveReportJsFn converts <table> to Markdown table instead of TSV
+  const fnExpr = extractImmersiveReportJsFn();
+  const makeCell = (text) => ({ textContent: text });
+  const makeRow = (cells) => ({ querySelectorAll: (s) => (s.includes("th") ? cells : []) });
+  const mockTable = {
+    nodeType: 1,
+    tagName: "TABLE",
+    querySelectorAll: (s) => (s === "tr" ? [makeRow([makeCell("Col A"), makeCell("Col|B")]), makeRow([makeCell("1"), makeCell("2")])] : []),
+  };
+  const mockMc = {
+    nodeType: 1,
+    tagName: "MESSAGE-CONTENT",
+    innerText: "Title\nCol A\tCol|B\n1\t2",
+    childNodes: [
+      { nodeType: 1, tagName: "H2", textContent: "Title" },
+      mockTable,
+      { nodeType: 1, tagName: "P", textContent: "Done." },
+    ],
+    querySelectorAll: (s) => (s === "table" ? [mockTable] : []),
+    cloneNode: () => mockMc,
+  };
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    querySelector: (s) => (s.includes("immersive-panel") ? {
+      getBoundingClientRect: () => ({ width: 800, height: 600 }),
+      querySelector: (q) => (q.includes("message-content") ? mockMc : null),
+    } : null),
+  };
+  try {
+    const extractFn = new Function(`return (${fnExpr});`)();
+    const res = extractFn({ querySelector: () => ({ getBoundingClientRect: () => ({ width: 100, height: 30 }), getAttribute: () => null }) }, "已完成");
+    assert.equal(res.panelVisible, true);
+    assert.ok(res.panelText.includes("| Col A | Col\\|B |"), `expected escaped md table header, got: ${res.panelText}`);
+    assert.ok(res.panelText.includes("| --- | --- |"));
+    assert.ok(res.panelText.includes("| 1 | 2 |"));
+    assert.ok(res.panelText.includes("## Title"));
+  } finally {
+    globalThis.document = prevDoc;
+  }
+
+  // 4) DR chart-phase & hard stall detection trigger status:"stalled" with autoStopped:false after 3 early reloads
+  assert.equal(isDeepResearchChartPhaseText("为报告制作图表..."), true);
+  assert.equal(isDeepResearchChartPhaseText("正在研究 12 个网站"), false);
+  let clock = 0;
+  let drReloads = 0;
+  let drStops = 0;
+  const drStallRes = await waitForGeminiSession({
+    sessionKey: "dr-stuck-chart",
+    pollMs: 100,
+    maxPollMs: 100,
+    stallReloadMs: 400,
+    drChartStallMs: 1500,
+    drHardStallMs: 5000,
+    timeoutMs: 60000,
+    deps: {
+      nowFn: () => clock,
+      sleepFn: async (ms) => { clock += ms; },
+      pollFn: async () => {
+        clock += 600;
+        return {
+          ok: true,
+          url: "https://gemini.google.com/app/dr-stuck",
+          respCount: 2,
+          isStreaming: true,
+          isDeepResearchActive: true,
+          activitySnippet: "为报告制作图表...",
+          responseChars: 0,
+          responseText: "",
+          activityHash: "same-hash",
+        };
+      },
+      reloadFn: async () => { drReloads++; return { reloaded: true }; },
+      stopFn: async () => { drStops++; return { stopped: true }; },
+    },
+  });
+  assert.equal(drStallRes.status, "stalled");
+  assert.equal(drStallRes.drStuck, true);
+  assert.equal(drStallRes.drChartPhase, true);
+  assert.equal(drStallRes.autoStopped, false);
+  assert.equal(drReloads, 3);
+  assert.equal(drStops, 0);
+
+  // 5) CLI --help on subcommand works cleanly (no INVALID_ARGUMENT)
+  const cliHelp = await execFileAsync(process.execPath, [path.join(ROOT, "src/cli.mjs"), "gemini-wait", "--help"]);
+  assert.match(cliHelp.stdout, /google-web-bridge \(gwb\)/);
+  assert.match(cliHelp.stdout, /--dr-stall-timeout/);
+  assert.match(cliHelp.stdout, /--prune-bare/);
+  assert.match(cliHelp.stdout, /--allow-over-concurrency/);
+
+  // 6) confirmCancelDeepResearchJsExpr clicks "是，取消" only inside research-cancel modal, ignores unrelated dialogs
+  const prevDoc2 = globalThis.document;
+  let cancelClicked = 0;
+  let deleteClicked = 0;
+  const makeDlg = (text, btnLabel, onClick) => ({
+    innerText: text,
+    getBoundingClientRect: () => ({ width: 320, height: 180 }),
+    querySelectorAll: () => [{
+      innerText: btnLabel,
+      disabled: false,
+      getBoundingClientRect: () => ({ width: 80, height: 32 }),
+      getAttribute: () => null,
+      click: onClick,
+    }],
+  });
+  globalThis.document = {
+    querySelectorAll: () => [
+      makeDlg("要删除此对话吗？", "删除", () => { deleteClicked++; }),
+      makeDlg("要取消研究吗？", "是，取消", () => { cancelClicked++; }),
+    ],
+  };
+  try {
+    const res = new Function(`return (${confirmCancelDeepResearchJsExpr()});`)();
+    assert.equal(res.confirmed, true);
+    assert.equal(res.label, "是，取消");
+    assert.equal(cancelClicked, 1);
+    assert.equal(deleteClicked, 0);
+  } finally {
+    globalThis.document = prevDoc2;
+  }
+});
+
+test("v1.2.5 overnight field fixes: Drive folderPath/budget/exact-match, CDP detach leak, refusal detection, early stalls, and bare /app prune TTL", async () => {
+  // 1) resolveEffectiveDriveFolderPath prevents nested ai-collab/ when folderUrl is given without folderPath
+  assert.equal(resolveEffectiveDriveFolderPath({}), "ai-collab");
+  assert.equal(resolveEffectiveDriveFolderPath({ folderUrl: "https://drive.google.com/drive/folders/abc123456789" }), "");
+  assert.equal(resolveEffectiveDriveFolderPath({ folderUrl: "https://drive.google.com/drive/folders/abc123456789", folderPath: "sub/dir" }), "sub/dir");
+  assert.equal(resolveEffectiveDriveFolderPath({ folderPath: "" }), "");
+
+  // 2) resolveDriveUploadWaitBudget clamps against deadlineAtMs with 5s safety margin
+  assert.equal(resolveDriveUploadWaitBudget(180000, null, 1000), 180000);
+  assert.equal(resolveDriveUploadWaitBudget(180000, 101000, 1000), 95000);
+  assert.equal(resolveDriveUploadWaitBudget(180000, 4000, 1000), 0);
+
+  // 3) matchDriveUploadedItems prefers exact filename over prefix substring
+  const driveMatched = matchDriveUploadedItems(
+    [
+      { id: "id-bak", name: "report.md.bak", rawText: "report.md.bak" },
+      { id: "id-exact", name: "report.md", rawText: "report.md" },
+    ],
+    ["report.md"]
+  );
+  assert.equal(driveMatched.length, 1);
+  assert.equal(driveMatched[0].fileId, "id-exact");
+
+  // 4) isModelRefusalResponse flags short boilerplate refusals without hitting long prose
+  assert.equal(isModelRefusalResponse("身为一个语言模型，我无法为你提供实时财经信息。"), true);
+  assert.equal(isModelRefusalResponse("我只会生成文本，无法直接完成该请求。"), true);
+  assert.equal(isModelRefusalResponse("I'm just a language model and I can't access real-time filings."), true);
+  assert.equal(isModelRefusalResponse("I can only generate text."), true);
+  assert.equal(isModelRefusalResponse("Gemini 目前无法回答。请稍后重试。"), false);
+  assert.equal(isModelRefusalResponse("报告正文：".repeat(60) + "身为一个语言模型"), false);
+
+  // 5) waitForGeminiSession exits immediately with status:"refused_response" and requiresUserAction:false
+  let refClock = 0;
+  const refRes = await waitForGeminiSession({
+    sessionKey: "refusal-test",
+    pollMs: 50,
+    maxPollMs: 50,
+    timeoutMs: 10000,
+    deps: {
+      nowFn: () => refClock,
+      sleepFn: async (ms) => { refClock += ms; },
+      pollFn: async () => ({
+        ok: true,
+        url: "https://gemini.google.com/app/refused123",
+        respCount: 1,
+        isStreaming: false,
+        responseChars: 22,
+        responseText: "我只会生成文本，无法协助处理该请求。",
+      }),
+    },
+  });
+  assert.equal(refRes.status, "refused_response");
+  assert.equal(refRes.exitCode, 4);
+  assert.equal(refRes.ok, false);
+  assert.equal(refRes.requiresUserAction, false);
+  assert.ok(refRes.retryHint);
+
+  // 6) Task zero-char early stall fires at taskZeroCharStallMs (before general stallTimeoutMs)
+  let zClock = 0;
+  const zeroRes = await waitForGeminiSession({
+    sessionKey: "task-zero-stall",
+    pollMs: 100,
+    maxPollMs: 100,
+    stallTimeoutMs: 50000,
+    taskZeroCharStallMs: 1800,
+    stallReloadMs: 0,
+    timeoutMs: 60000,
+    deps: {
+      nowFn: () => zClock,
+      sleepFn: async (ms) => { zClock += ms; },
+      pollFn: async () => {
+        zClock += 500;
+        return {
+          ok: true,
+          url: "https://gemini.google.com/app/zero123",
+          respCount: 1,
+          isStreaming: true,
+          planStep: "开始使用",
+          responseChars: 0,
+          responseText: "",
+          activityHash: "stuck-zero",
+        };
+      },
+      stopFn: async () => ({ stopped: true }),
+    },
+  });
+  assert.equal(zeroRes.status, "stalled");
+  assert.ok(zeroRes.elapsedMs < 5000, `expected early zero-char stall, got ${zeroRes.elapsedMs}ms`);
+
+  // 7) DR low-char (<200 chars, non-chart) stall fires at drEmptyStallMs after 3 silent reloads (before drHardStallMs)
+  let dClock = 0;
+  let dReloads = 0;
+  const drEmptyRes = await waitForGeminiSession({
+    sessionKey: "dr-empty-stall",
+    pollMs: 100,
+    maxPollMs: 100,
+    stallReloadMs: 400,
+    drEmptyStallMs: 2200,
+    drHardStallMs: 50000,
+    timeoutMs: 60000,
+    deps: {
+      nowFn: () => dClock,
+      sleepFn: async (ms) => { dClock += ms; },
+      pollFn: async () => {
+        dClock += 500;
+        return {
+          ok: true,
+          url: "https://gemini.google.com/app/dr-empty",
+          respCount: 2,
+          isStreaming: true,
+          isDeepResearchActive: true,
+          activitySnippet: "正在研究 1 个网站",
+          responseChars: 64,
+          responseText: "x".repeat(64),
+          activityHash: "same-dr-hash",
+        };
+      },
+      reloadFn: async () => { dReloads++; return { reloaded: true }; },
+      stopFn: async () => ({ stopped: true }),
+    },
+  });
+  assert.equal(drEmptyRes.status, "stalled");
+  assert.equal(drEmptyRes.drStuck, true);
+  assert.equal(drEmptyRes.drChartPhase, false);
+  assert.equal(dReloads, 3);
+  assert.ok(drEmptyRes.elapsedMs < 10000, `expected early empty DR stall, got ${drEmptyRes.elapsedMs}ms`);
+
+  // 8) attachTab detaches stale sessionId before re-attaching a fresh sessionId (prevents daemon sessionSubscribers leak)
+  const { CdpClient } = await import("../src/lib/cdp.mjs");
+  const fakeAttachClient = Object.create(CdpClient.prototype);
+  const attachCalls = [];
+  fakeAttachClient.attachedSessions = new Map([["t1", "old-sid"]]);
+  fakeAttachClient.call = async (method, params, sid) => {
+    attachCalls.push({ method, params, sid });
+    if (method === "Runtime.evaluate" && sid === "old-sid") throw new Error("timeout");
+    if (method === "Target.attachToTarget") return { sessionId: "new-sid" };
+    return {};
+  };
+  const reattached = await fakeAttachClient.attachTab("t1");
+  assert.equal(reattached.sessionId, "new-sid");
+  assert.ok(attachCalls.some((c) => c.method === "Target.detachFromTarget" && c.params?.sessionId === "old-sid"));
+
+  // 9) pruneIdleWorkerTabs recycles idle bare /app tabs faster via bareAppIdleMs without touching active /app/<id> tabs
+  const nowTs = Date.now();
+  const bareClient = Object.create(CdpClient.prototype);
+  const closedIds = [];
+  bareClient.readWorkerState = async () => ({
+    mode: "worker",
+    windowId: 1,
+    tabs: {
+      "gemini:bare": { targetId: "b1", url: "https://gemini.google.com/app", lastUsedAt: nowTs - 12 * 60 * 1000 },
+      "gemini:real": { targetId: "r1", url: "https://gemini.google.com/app/thread99", lastUsedAt: nowTs - 12 * 60 * 1000 },
+    },
+  });
+  bareClient.writeWorkerState = async () => {};
+  bareClient.listPages = async () => [
+    { targetId: "b1", url: "https://gemini.google.com/app", title: "Google Gemini" },
+    { targetId: "r1", url: "https://gemini.google.com/app/thread99", title: "Real Thread" },
+  ];
+  bareClient._probeTabBusyState = async () => "idle";
+  bareClient.closeTab = async (id) => { closedIds.push(id); };
+  const barePrune = await bareClient.pruneIdleWorkerTabs({ idleMs: 45 * 60 * 1000, bareAppIdleMs: 10 * 60 * 1000, nowMs: nowTs });
+  assert.deepEqual(closedIds, ["b1"]);
+  assert.equal(barePrune.closed.length, 1);
+  assert.equal(barePrune.kept.some((k) => k.targetId === "r1" && k.reason === "within_ttl"), true);
 });

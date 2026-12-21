@@ -33,7 +33,7 @@ cd google-web-bridge
 npm install
 npm test
 # 強く推奨: グローバル `gwb` コマンド登録 + `./skills/google-web-bridge/` フォルダごと導入
-# （`gwb gemini-wait` の 0 トークン待機により、タイマー監視と比べてローカル AI トークンを 70%〜80% 削減できます）
+# （長時間は `gwb gemini-wait --notify` がローカルで 0 LLM トークン待機し、12,000 文字超は自動保存します）
 npm link
 # 例: cp -R ./skills/google-web-bridge ~/.claude/skills/ （Cursor は ~/.cursor/skills/）
 ```
@@ -44,7 +44,9 @@ npm link
 
 - **オプション B1 — メインインスタンス（追加ログイン不要）**：日常のブラウザで `chrome://inspect/#remote-debugging` を有効化。Chrome 144+ では起動後の初回接続時のみ *「リモートデバッグを許可しますか？」* で一度 **許可** をクリックすれば、その後は同一セッション中ダイアログは表示されません。
 - **オプション B2 — 専用新規インスタンス / ユーザー指定インスタンス（再起動後も完全ポップアップなし）**：非デフォルトの `--user-data-dir` と `--remote-debugging-port=9222` で専用インスタンスを起動して 1 回だけログインし、`gwb config set devtoolsPortFile "<独立ディレクトリ>/DevToolsActivePort"` を実行すれば MCP・CLI・デーモンすべてが永続同期されます。
-- **サイレント自己修復 & 自動一時停止**：`page_error` はまずサイレントに 1 回「再試行」、`stalled` は既定で最大 2 回タブを再読み込み（4 分早期リロード＋15 分最終確認）して 60 秒確認したうえで停滞継続時のみ自動で Stop をクリック、`browser_disconnected` は最大 5 回自動再接続（途中で `gwb daemon` を自動再起動）します。12,000 文字超の回答は自動的に `~/.google-web-bridge/outputs/` へ保存され、コンテキスト溢れを防ぎます。ログイン切れ・CAPTCHA (`BLOCKED_RECAPTCHA`) 等の手動対応が必要な場合のみ通知と選択肢（`recovery.userChoices`）を提示します。
+- **バックグラウンド表示モード（`windowMode`）**：既定は `worker`（最小化専用ウィンドウ `GWB Worker (Background AI)`）。単一ウィンドウで使いたい場合は `gwb config set windowMode main` と、任意のゼロ通信拡張 [`extensions/gwb-tab-group/`](./extensions/gwb-tab-group/)（左端の折りたたみ `GWB` グループ＋メモリ節約破棄防止）を利用できます。
+- **サイレント自己修復 & 自動一時停止**：`page_error` はまずサイレントに 1 回「再試行」、`stalled` は既定で最大 2 回タブを再読み込み（4 分早期リロード＋15 分最終確認、DR はチャート 25 分 / ハード停滞 45 分で通知）して 60 秒確認したうえで停滞継続時のみ自動で Stop をクリック、`browser_disconnected` は最大 5 回自動再接続（途中で `gwb daemon` を自動再起動）します。12,000 文字超の回答は自動的に `~/.google-web-bridge/outputs/` へ保存され、手動対応が必要な場合のみ通知と選択肢（`recovery.userChoices`）を提示します。
+- **リスク境界**：Cookie 抽出・プロキシ・CAPTCHA 回避は一切行いませんが、**「リスク 0」ではありません**（過負荷時は reCAPTCHA や制限、過度な濫用は ToS リスクがあります）。公式 SLA が必要な場合は有料 Gemini API をご利用ください。
 
 ```bash
 node src/cli.mjs daemon start

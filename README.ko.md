@@ -33,7 +33,7 @@ cd google-web-bridge
 npm install
 npm test
 # 강력 권장: 전역 `gwb` CLI 등록 + `./skills/google-web-bridge/` 폴더 전체 설치
-# (`gwb gemini-wait` 0토큰 백그라운드 대기로 타이머 폴링 대비 로컬 AI 토큰을 70%~80% 절감합니다)
+# (장시간 작업은 `gwb gemini-wait --notify`가 로컬에서 0 LLM 토큰으로 대기하며 12,000자 초과 응답은 자동 저장됩니다)
 npm link
 # 예: cp -R ./skills/google-web-bridge ~/.claude/skills/ (Cursor는 ~/.cursor/skills/)
 ```
@@ -44,7 +44,9 @@ npm link
 
 - **옵션 B1 — 메인 인스턴스 (추가 로그인 불필요)**: 사용 중인 브라우저에서 `chrome://inspect/#remote-debugging`을 활성화합니다. Chrome 144+에서는 브라우저 재시작 후 데몬 첫 연결 시 *"원격 디버깅을 허용하시겠습니까?"* 팝업을 한 번만 **허용**하면 이후 세션 동안 팝업 없이 동작합니다.
 - **옵션 B2 — 전용 새 인스턴스 또는 사용자 지정 인스턴스 (재시작 후에도 팝업 0회)**: 비기본 `--user-data-dir` + `--remote-debugging-port=9222`로 전용 인스턴스를 실행해 한 번만 로그인하고 `gwb config set devtoolsPortFile "<경로>/DevToolsActivePort"`를 실행하면 MCP·CLI·데몬이 영구 동기화됩니다.
-- **자동 자가 복구 및 정체 일시정지**: `page_error`는 먼저 백그라운드에서 1회 자동 재시도, `stalled`는 기본 최대 2회 탭 새로고침(4분 조기 새로고침 + 15분 최종 확인) 후 60초간 진전이 없을 때만 자동 Stop, `browser_disconnected`는 최대 5회 자동 재연결(중간 `gwb daemon` 재시작 포함)을 시도합니다. 12,000자 초과 응답은 `~/.google-web-bridge/outputs/`에 자동 저장되며, 수동 개입이 꼭 필요한 경우(`auth_expired`, `blocked_recaptcha`, 재시도 소진)에만 알림과 선택지(`recovery.userChoices`)를 제공합니다.
+- **백그라운드 탭 모드 (`windowMode`)**: 기본은 `worker`(최소화 전용 창 `GWB Worker (Background AI)`). 단일 창 사용을 원하면 `gwb config set windowMode main`과 선택형 제로 네트워크 확장 [`extensions/gwb-tab-group/`](./extensions/gwb-tab-group/)(좌측 접힌 `GWB` 그룹 + 메모리 절약 폐기 방지)를 함께 사용할 수 있습니다.
+- **자동 자가 복구 및 정체 일시정지**: `page_error`는 먼저 백그라운드에서 1회 자동 재시도, `stalled`는 기본 최대 2회 탭 새로고침(4분 조기 새로고침 + 15분 최종 확인, DR은 차트 25분 / 하드 정체 45분 알림) 후 60초간 진전이 없을 때만 자동 Stop, `browser_disconnected`는 최대 5회 자동 재연결(중간 `gwb daemon` 재시작 포함)을 시도합니다. 12,000자 초과 응답은 `~/.google-web-bridge/outputs/`에 자동 저장되며, 수동 개입이 꼭 필요한 경우(`auth_expired`, `blocked_recaptcha`, 재시도 소진)에만 알림과 선택지(`recovery.userChoices`)를 제공합니다.
+- **리스크 안내**: 쿠키 추출·프록시·CAPTCHA 우회는 없지만 **“위험 0”은 아닙니다**(과부하 시 reCAPTCHA/제한, 과도한 남용 시 ToS 위험). 공식 SLA가 필요하면 유료 Gemini API를 사용하세요.
 
 ```bash
 node src/cli.mjs daemon start

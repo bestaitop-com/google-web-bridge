@@ -7,7 +7,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { flowExportAsset, flowGenerateImage, flowGenerateVideo, flowRemoveBackground, flowRunQuickTool, inspectFlow } from "./drivers/flow.mjs";
 import { flowMusicDownloadExisting, flowMusicGenerate, getFlowMusicCredits } from "./drivers/flowmusic.mjs";
-import { listDriveFolderWeb, pullFromDriveWeb, uploadFilesToDriveWeb } from "./drivers/gdrive-web.mjs";
+import { listDriveFolderWeb, pullFromDriveWeb, resolveEffectiveDriveFolderPath, uploadFilesToDriveWeb } from "./drivers/gdrive-web.mjs";
 import { confirmDeepResearchPlan, confirmGeminiTaskCard, downloadGeminiArtifacts, pollGeminiSession, resolveAutoApprove, runGeminiBatch, runGeminiWeb } from "./drivers/gemini-web.mjs";
 import { askNotebook, exportNotebookStudioArtifacts, generateNotebookStudioArtifacts, inspectNotebook, inspectNotebookStudio, setNotebookInstructions, uploadNotebookSources } from "./drivers/notebook.mjs";
 import { applyChangesToRepo } from "./lib/apply.mjs";
@@ -15,6 +15,7 @@ import { CdpClient, readChromeWsUrl, resolvePersistCdp, resolveWindowMode } from
 import { getDaemonStatus } from "./lib/daemon.mjs";
 import { isNodeVersionSupported } from "./lib/doctor.mjs";
 import { readLockStatus, withBridgeLock } from "./lib/lock.mjs";
+import { capMcpWaitArgs, withMcpTimeoutHandoff } from "./lib/mcp-wait.mjs";
 import { runAudioMaster, runStandeeCutout } from "./lib/media.mjs";
 import { packRepository, syncPackedFilesToGdrive } from "./lib/pack.mjs";
 import { deleteSession, getStatePaths, getSurfaceCooldown, listSessions, loadConfigSync, redactConfigForDisplay } from "./lib/state.mjs";
@@ -22,9 +23,9 @@ import { deleteSession, getStatePaths, getSurfaceCooldown, listSessions, loadCon
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PKG_VERSION = (() => {
   try {
-    return JSON.parse(fs.readFileSync(path.resolve(SRC_DIR, "../package.json"), "utf8")).version || "1.2.2";
+    return JSON.parse(fs.readFileSync(path.resolve(SRC_DIR, "../package.json"), "utf8")).version || "unknown";
   } catch {
-    return "1.2.2";
+    return "unknown";
   }
 })();
 const MCP_STARTED_AT = new Date().toISOString();
@@ -230,29 +231,38 @@ registerSafe(
 
 registerSafe(
   "gdrive_upload",
-  "Upload local files (e.g. packed repo .zip / .txt shards) to a Google Drive folder (e.g. ai-collab/<project>). Tries gdrive CLI first and automatically falls back to authenticated Chrome Drive Web inside the ghost worker window.",
+  "Upload local files (e.g. packed repo .zip / .txt shards) to a Google Drive folder (e.g. ai-collab/<project>). When folderUrl is given without folderPath, uploads directly into folderUrl (no nested ai-collab subfolder). Sync wait is capped cleanly before MCP's 180s RPC timeout.",
   {
     files: z.array(z.string().min(1)).min(1),
-    folderPath: z.string().default("ai-collab"),
+    folderPath: z.string().optional(),
     folderUrl: z.string().optional(),
     channel: z.enum(["auto", "web", "cli"]).default("auto"),
-    timeoutMs: z.number().int().min(10000).max(300000).default(180000),
+    timeoutMs: z.number().int().min(10000).max(300000).default(125000),
   },
   async ({ files, folderPath, folderUrl, channel, timeoutMs }) => {
+    const effectiveFolderPath = resolveEffectiveDriveFolderPath({ folderPath, folderUrl });
+    const cap = capMcpWaitArgs({ timeoutMs, wait: true }, { forceCap: true });
+    const uploadOpts = {
+      files,
+      folderPath: effectiveFolderPath,
+      folderUrl,
+      timeoutMs: cap.effectiveArgs.timeoutMs,
+      deadlineAtMs: cap.deadlineAtMs,
+    };
     if (channel === "web" || folderUrl) {
-      return uploadFilesToDriveWeb({ files, folderPath, folderUrl, timeoutMs });
+      return uploadFilesToDriveWeb(uploadOpts);
     }
     if (channel === "cli") {
-      return syncPackedFilesToGdrive(files, folderPath);
+      return syncPackedFilesToGdrive(files, effectiveFolderPath);
     }
-    const cliRes = await syncPackedFilesToGdrive(files, folderPath);
+    const cliRes = await syncPackedFilesToGdrive(files, effectiveFolderPath);
     if (cliRes?.ok) return { ...cliRes, channel: "gdrive-cli" };
     if (cliRes?.code === "SECRET_FILE_BLOCKED" || cliRes?.code === "INVALID_ARGUMENT") {
       const err = new Error(cliRes.error || "Drive upload rejected");
       err.code = cliRes.code;
       throw err;
     }
-    const webRes = await uploadFilesToDriveWeb({ files, folderPath, folderUrl, timeoutMs });
+    const webRes = await uploadFilesToDriveWeb(uploadOpts);
     return { ...webRes, cliFallbackError: cliRes?.error || null };
   }
 );
@@ -299,28 +309,6 @@ const NOTEBOOK_MODELS = ["auto", "fast", "thinking", "pro", "hydrogen", "neon", 
 const geminiModelEnum = () => z.enum(GEMINI_MODELS);
 const notebookModelEnum = () => z.enum(NOTEBOOK_MODELS);
 
-const DEFAULT_MCP_MAX_SYNC_WAIT_MS = 145000;
-
-function resolveMcpMaxSyncWaitMs() {
-  const raw = Number(process.env.GWB_MCP_MAX_SYNC_WAIT_MS);
-  if (Number.isFinite(raw) && raw >= 15000) return raw;
-  return DEFAULT_MCP_MAX_SYNC_WAIT_MS;
-}
-
-function capMcpWaitArgs(args, { forceCap = false } = {}) {
-  const maxSyncMs = resolveMcpMaxSyncWaitMs();
-  const wantsSyncWait = forceCap || args.wait !== false;
-  if (!wantsSyncWait) return { effectiveArgs: args, capped: false, maxSyncMs };
-  const requested = Number(args.timeoutMs) || 240000;
-  if (requested <= maxSyncMs) return { effectiveArgs: args, capped: false, maxSyncMs };
-  return {
-    effectiveArgs: { ...args, timeoutMs: maxSyncMs },
-    capped: true,
-    requestedTimeoutMs: requested,
-    maxSyncMs,
-  };
-}
-
 // 3. Gemini Web (Chat / Task / Deep Research / Canvas)
 registerSafe(
   "gemini_web_run",
@@ -344,6 +332,7 @@ registerSafe(
     waitForReset: z.boolean().default(false).describe("When a hard quota/rate limit banner with a known reset time (<= maxResetWaitMs) is active, automatically sleep until reset + 60s buffer and retry submission."),
     maxResetWaitMs: z.number().int().min(5000).max(24 * 60 * 60 * 1000).default(90 * 60 * 1000).describe("Maximum duration in milliseconds to auto-sleep waiting for quota reset when waitForReset=true (default 90 minutes)."),
     ignoreCooldown: z.boolean().default(false).describe("Bypass the cached account-level rate-limit cooldown check in pacing.json (e.g. when explicitly switching to a non-limited model tier)."),
+    allowOverConcurrency: z.boolean().default(false).describe("Bypass the global cross-chat maxConcurrentTasks heavy-job limit (counts active Task + Deep Research tabs; default 4, warn at 3) for this launch."),
     keepTabOpen: z.boolean().default(true),
     agent: z.string().default("mcp"),
   },
@@ -351,16 +340,9 @@ registerSafe(
     const cap = capMcpWaitArgs(args, {
       forceCap: Boolean(args.autoConfirmDeepResearch && args.tool === "deep_research" && !args.temporary),
     });
-    const res = await runGeminiWeb(cap.effectiveArgs);
-    if (cap.capped && res && res.status === "timeout") {
-      return {
-        ...res,
-        handedOffBeforeMcpTimeout: true,
-        mcpSyncWaitCapMs: cap.maxSyncMs,
-        note: `Returned cleanly before MCP 180s RPC timeout (capped sync wait at ${Math.round(cap.maxSyncMs / 1000)}s); session is saved and still running on Gemini Web. ${res.note || ""}`.trim(),
-      };
-    }
-    return res;
+    const runArgs = cap.capped ? { ...cap.effectiveArgs, deadlineAtMs: cap.deadlineAtMs } : cap.effectiveArgs;
+    const res = await runGeminiWeb(runArgs);
+    return withMcpTimeoutHandoff(cap, res);
   }
 );
 
@@ -402,7 +384,11 @@ registerSafe(
     wait: z.boolean().default(false),
     timeoutMs: z.number().int().min(5000).max(600000).default(240000),
   },
-  async (args) => confirmGeminiTaskCard(capMcpWaitArgs(args).effectiveArgs)
+  async (args) => {
+    const cap = capMcpWaitArgs(args);
+    const runArgs = cap.capped ? { ...cap.effectiveArgs, deadlineAtMs: cap.deadlineAtMs } : cap.effectiveArgs;
+    return withMcpTimeoutHandoff(cap, await confirmGeminiTaskCard(runArgs));
+  }
 );
 
 registerSafe(
@@ -414,7 +400,11 @@ registerSafe(
     wait: z.boolean().default(true),
     timeoutMs: z.number().int().min(10000).max(600000).default(420000),
   },
-  async (args) => confirmDeepResearchPlan(capMcpWaitArgs(args).effectiveArgs)
+  async (args) => {
+    const cap = capMcpWaitArgs(args);
+    const runArgs = cap.capped ? { ...cap.effectiveArgs, deadlineAtMs: cap.deadlineAtMs } : cap.effectiveArgs;
+    return withMcpTimeoutHandoff(cap, await confirmDeepResearchPlan(runArgs));
+  }
 );
 
 registerSafe(
@@ -493,7 +483,11 @@ registerSafe(
     timeoutMs: z.number().int().min(5000).max(600000).default(240000),
     agent: z.string().default("mcp"),
   },
-  async (args) => askNotebook(capMcpWaitArgs(args).effectiveArgs)
+  async (args) => {
+    const cap = capMcpWaitArgs(args);
+    const runArgs = cap.capped ? { ...cap.effectiveArgs, deadlineAtMs: cap.deadlineAtMs } : cap.effectiveArgs;
+    return withMcpTimeoutHandoff(cap, await askNotebook(runArgs), { surface: "Gemini Notebook" });
+  }
 );
 
 registerSafe(

@@ -2,7 +2,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { BridgeError, CdpClient } from "../lib/cdp.mjs";
-import { MODEL_PATTERNS, normalizeGeminiModel, submitPromptOnly, waitForPromptResult } from "./gemini-web.mjs";
+import { computeRemainingWaitMs, MODEL_PATTERNS, normalizeGeminiModel, submitPromptOnly, waitForPromptResult } from "./gemini-web.mjs";
 import { randomJitterMs, sleep, withBridgeLock } from "../lib/lock.mjs";
 import { getSession, recordSurfaceAction, upsertSession } from "../lib/state.mjs";
 
@@ -205,6 +205,7 @@ export async function askNotebook({
   thinking = "high",
   wait = true,
   timeoutMs = 240000,
+  deadlineAtMs = null,
   agent = "bridge",
 }) {
   if (!prompt || !String(prompt).trim()) {
@@ -282,7 +283,19 @@ export async function askNotebook({
     });
 
     // Release chrome-bridge lock during long response streaming so concurrent gwb gemini-wait never blocks
-    const res = await waitForPromptResult(cdp, sessionId, beforeCount, { wait, timeoutMs });
+    const remainingWaitMs = computeRemainingWaitMs(timeoutMs, deadlineAtMs);
+    const res =
+      wait && remainingWaitMs <= 0
+        ? {
+            status: "timeout",
+            url: await cdp.evalJs(sessionId, "location.href", { timeoutMs: 3000 }).catch(() => notebookUrl || ""),
+            responseText: "",
+            note: "MCP sync wait budget exhausted before polling Notebook response; request remains submitted.",
+          }
+        : await waitForPromptResult(cdp, sessionId, beforeCount, {
+            wait,
+            timeoutMs: remainingWaitMs > 0 ? remainingWaitMs : timeoutMs,
+          });
 
     if (sessionKey) {
       const prev = await getSession(sessionKey);

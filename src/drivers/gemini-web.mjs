@@ -12,6 +12,7 @@ import {
   deleteSession,
   getSession,
   getSurfaceCooldown,
+  listSessions,
   loadConfigSync,
   recordSurfaceAction,
   setSurfaceCooldown,
@@ -694,6 +695,8 @@ export const PAGE_ERROR_PATTERNS = [
   /something went wrong/i,
   /an error occurred/i,
   /unable to (?:generate|create|complete) (?:a )?response/i,
+  /unable to answer/i,
+  /can(?:not|'t|’t) answer/i,
   /network error/i,
   /connection (?:lost|interrupted|error)/i,
   /request (?:failed|timed out)/i,
@@ -701,10 +704,42 @@ export const PAGE_ERROR_PATTERNS = [
   /出了点问题/,
   /发生了?(?:未知)?错误/,
   /无法生成回复/,
+  /(?:目前|暂时)无法回答/,
   /网络连接(?:异常|已断开|中断)/,
   /响应(?:失败|中断)/,
   /服务暂时不可用/,
 ];
+
+// Full-bubble standalone error notices rendered inside <message-content> rather than an external banner
+// (e.g. "Gemini 目前无法回答。请稍后重试。"). Strict anchoring avoids false positives on normal LLM prose.
+export const MODEL_ERROR_RESPONSE_PATTERNS = [
+  /^(?:Gemini\s*)?(?:目前|暂时)无法回答[。，,.!！]*(?:\s*请稍后(?:重|再)?试[。，,.!！]*)?$/i,
+  /^(?:Gemini\s*)?(?:can(?:not|'t|’t)|is unable to|isn['’]t able to)\s+answer(?:\s+(?:this|that|your request|this request))?(?:\s+(?:right now|at the moment))?[.,]*(?:\s*please try again(?:\s+later)?[.]*)?$/i,
+  /^(?:出了点问题|发生了?(?:未知)?错误|无法生成回复)[。，,.!！]*(?:\s*请稍后(?:重|再)?试[。，,.!！]*)?$/i,
+  /^(?:something went wrong|an error occurred)[.,]*(?:\s*please try again(?:\s+later)?[.]*)?$/i,
+];
+
+export const MODEL_REFUSAL_RESPONSE_PATTERNS = [
+  /^(?:抱歉[，,。.!！\s]*)?(?:身为一个|作为一个|作为)(?:大型)?(?:语言模型|人工智能|AI(?:助手|模型)?)/i,
+  /^(?:抱歉[，,。.!！\s]*)?我只会(?:生成|处理|回答)文本/i,
+  /^(?:抱歉[，,。.!！\s]*)?我无法(?:完成|执行|协助|提供|检索|访问)(?:此|该|这个|实时)/i,
+  /^(?:sorry[,.!\s]*)?(?:i['’]m|i am)\s+(?:just\s+|only\s+)?an?\s+(?:ai|language model)/i,
+  /^(?:sorry[,.!\s]*)?i can only (?:generate|produce|process) text/i,
+];
+
+export function isModelErrorResponse(text = "") {
+  const s = String(text || "").trim().replace(/\s+/g, " ");
+  if (!s || s.length > 120) return false;
+  if (isRateLimitMessage(s)) return false;
+  return MODEL_ERROR_RESPONSE_PATTERNS.some((re) => re.test(s));
+}
+
+export function isModelRefusalResponse(text = "") {
+  const s = String(text || "").trim().replace(/\s+/g, " ");
+  if (!s || s.length > 220) return false;
+  if (isRateLimitMessage(s) || isModelErrorResponse(s)) return false;
+  return MODEL_REFUSAL_RESPONSE_PATTERNS.some((re) => re.test(s));
+}
 
 export function isRateLimitMessage(text = "") {
   const s = String(text || "").trim();
@@ -725,6 +760,12 @@ export const DEEP_RESEARCH_COMPLETED_RE =
 
 export const DEEP_RESEARCH_ACTIVE_RE =
   /正在研究\s*\d*\s*个?网站|为报告制作图表|正在整理研究报告|正在分析研究结果|正在生成报告|我这就开始[。.]?\s*研究完成后|在我进行研究时.*你可以.*离开|Researching\s+\d*\s*websites|Creating charts|Generating (?:your )?report|I['’]ll start researching|You can leave this chat/i;
+
+export const DEEP_RESEARCH_CHART_PHASE_RE = /为报告制作图表|Creating charts|Generating charts/i;
+
+export function isDeepResearchChartPhaseText(text = "") {
+  return DEEP_RESEARCH_CHART_PHASE_RE.test(String(text || ""));
+}
 
 export function isDeepResearchCompletedText(text = "") {
   return DEEP_RESEARCH_COMPLETED_RE.test(String(text || ""));
@@ -824,7 +865,8 @@ export function extractImmersiveReportJsFn() {
     const mcEl = panel.querySelector?.('message-content, [data-test-id="message-content"]');
     const extractPanelText = (root, stripExtra = false) => {
       if (!root) return '';
-      if (!stripExtra) {
+      const hasTable = typeof root.querySelectorAll === 'function' && root.querySelectorAll('table').length > 0;
+      if (!stripExtra && !hasTable) {
         const rawInner = (root.innerText || '').trim();
         if (rawInner.length > 0) return rawInner;
       }
@@ -836,6 +878,75 @@ export function extractImmersiveReportJsFn() {
         for (const n of work.querySelectorAll(extraSel ? (stripSel + ', ' + extraSel) : stripSel)) {
           n.remove?.();
         }
+      }
+      const tableToMd = (tbl) => {
+        const rows = [...(tbl.querySelectorAll?.('tr') || [])].map((tr) =>
+          [...(tr.querySelectorAll?.('th, td') || [])].map((c) =>
+            (c.textContent || '').replace(/\\s+/g, ' ').trim().replace(/\\|/g, '\\\\|')
+          )
+        ).filter((r) => r.length > 0);
+        if (rows.length === 0) return '';
+        const cols = Math.max(...rows.map((r) => r.length));
+        const pad = (r) => {
+          const out = r.slice();
+          while (out.length < cols) out.push('');
+          return '| ' + out.join(' | ') + ' |';
+        };
+        const sep = '| ' + Array(cols).fill('---').join(' | ') + ' |';
+        const lines = [pad(rows[0]), sep];
+        for (let i = 1; i < rows.length; i++) lines.push(pad(rows[i]));
+        return lines.join('\\n');
+      };
+      if (hasTable && work.childNodes && work.childNodes.length > 0) {
+        const blocksOut = [];
+        const walk = (node) => {
+          if (!node) return;
+          if (node.nodeType === 3) {
+            const t = (node.textContent || '').trim();
+            if (t) blocksOut.push(t);
+            return;
+          }
+          if (node.nodeType !== 1) return;
+          const tag = String(node.tagName || '').toUpperCase();
+          if (tag === 'TABLE') {
+            const md = tableToMd(node);
+            if (md) blocksOut.push(md);
+            return;
+          }
+          if (tag === 'PRE') {
+            const code = (node.textContent || '').trimEnd();
+            if (code) blocksOut.push(code);
+            return;
+          }
+          if (/^H[1-6]$/.test(tag)) {
+            const level = Number(tag[1]) || 2;
+            const t = (node.textContent || '').replace(/\\s+/g, ' ').trim();
+            if (t) blocksOut.push('#'.repeat(level) + ' ' + t);
+            return;
+          }
+          if (tag === 'LI') {
+            const t = (node.textContent || '').replace(/\\s+/g, ' ').trim();
+            if (t) blocksOut.push('- ' + t);
+            return;
+          }
+          if (tag === 'BLOCKQUOTE') {
+            const t = (node.textContent || '').replace(/\\s+/g, ' ').trim();
+            if (t) blocksOut.push('> ' + t);
+            return;
+          }
+          if (tag === 'HR') {
+            blocksOut.push('---');
+            return;
+          }
+          if (tag === 'P') {
+            const t = (node.textContent || '').replace(/\\s+/g, ' ').trim();
+            if (t) blocksOut.push(t);
+            return;
+          }
+          for (const ch of [...(node.childNodes || [])]) walk(ch);
+        };
+        walk(work);
+        if (blocksOut.length > 0) return blocksOut.join('\\n\\n');
       }
       const blocks = typeof work.querySelectorAll === 'function'
         ? [...work.querySelectorAll('h1,h2,h3,h4,p,li,pre,tr')]
@@ -1057,7 +1168,7 @@ export function waitStatusExitCode(status) {
     return 2;
   }
   if (status === "stalled" || status === "timeout") return 3;
-  if (status === "page_error" || status === "browser_disconnected") return 4;
+  if (status === "page_error" || status === "refused_response" || status === "browser_disconnected") return 4;
   return 1;
 }
 
@@ -1104,6 +1215,19 @@ export function buildRecoveryGuide(
               "Split the task into a smaller scope or add stricter test timeouts and retry",
               "Stop here and keep any partial results collected so far",
             ],
+        resumeCommand,
+      };
+    case "refused_response":
+      return {
+        actionRequired: false,
+        summary: "Gemini Web returned a boilerplate false-refusal (no manual approval required).",
+        suggestedChecks: [
+          "Inspect the prompt wording for phrases that trigger over-cautious refusals in high-thinking Chinese chat mode.",
+        ],
+        userChoices: [
+          "Retry in a fresh chat with thinking='medium'",
+          "Shorten or reframe the prompt (or switch between Chinese and English)",
+        ],
         resumeCommand,
       };
     case "page_error":
@@ -1707,6 +1831,28 @@ async function attachFilesToGemini(cdp, sessionId, filePaths, { uploadTimeoutMs 
   return { ...up, uploadTimeoutMs: effectiveTimeoutMs };
 }
 
+export function findSendButtonJsExpr() {
+  return `[...document.querySelectorAll('gem-icon-button.send-button button, button')].find((b) => {
+    const r = b.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    if (b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
+    if (typeof b.closest === 'function' && b.closest('bard-sidenav, mat-sidenav, [role="navigation"], conversations-list')) return false;
+    const aria = String(b.getAttribute('aria-label') || '').trim();
+    const cls = String(b.className || '');
+    if (/停止|Stop/i.test(aria) || /stop-button|stop-icon/i.test(cls)) return false;
+    if (b.querySelector?.('.stop-icon, mat-icon[fonticon="stop"]')) return false;
+    return /发送|Send|提交|Submit/i.test(aria) || /send-button/.test(cls) || Boolean(b.closest?.('gem-icon-button.send-button'));
+  })`;
+}
+
+export function computeRemainingWaitMs(timeoutMs, deadlineAtMs, { nowMs = Date.now(), minWaitMs = 0 } = {}) {
+  const base = Number(timeoutMs) || 240000;
+  if (!Number.isFinite(deadlineAtMs) || deadlineAtMs <= 0) return base;
+  const remaining = Math.round(deadlineAtMs - nowMs);
+  if (minWaitMs <= 0 && remaining < 5000) return 0;
+  return Math.max(minWaitMs, Math.min(base, remaining));
+}
+
 export async function submitPromptOnly(cdp, sessionId, prompt) {
   const beforeCounts = await cdp.evalJs(
     sessionId,
@@ -1721,17 +1867,7 @@ export async function submitPromptOnly(cdp, sessionId, prompt) {
       ? Number(beforeCounts.userQueryCount) || 0
       : null;
 
-  const findSendBtnJsExpr = `[...document.querySelectorAll('gem-icon-button.send-button button, button')].find((b) => {
-    const r = b.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) return false;
-    if (b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
-    if (typeof b.closest === 'function' && b.closest('bard-sidenav, mat-sidenav, [role="navigation"], conversations-list')) return false;
-    const aria = String(b.getAttribute('aria-label') || '').trim();
-    const cls = String(b.className || '');
-    if (/停止|Stop/i.test(aria) || /stop-button|stop-icon/i.test(cls)) return false;
-    if (b.querySelector?.('.stop-icon, mat-icon[fonticon="stop"]')) return false;
-    return /发送|Send|提交|Submit/i.test(aria) || /send-button/.test(cls) || Boolean(b.closest?.('gem-icon-button.send-button'));
-  })`;
+  const findSendBtnJsExpr = findSendButtonJsExpr();
 
   const sent = await cdp.evalJs(
     sessionId,
@@ -1785,6 +1921,28 @@ export async function submitPromptOnly(cdp, sessionId, prompt) {
       if (rateLimitBlocked) {
         return { ok: false, rateLimited: true, rateLimitBanner: rateLimitBlocked, reason: 'rate_limited' };
       }
+      // Re-verify editor wasn't wiped by a late attachment chip re-render during the send-enable wait
+      if ((ed.textContent || '').trim().length === 0) {
+        ed.focus();
+        try {
+          document.execCommand('selectAll', false, null);
+          document.execCommand('insertText', false, text);
+        } catch {}
+        if ((ed.textContent || '').trim().length === 0) {
+          const lines = text.split(/\\r?\\n/);
+          const frag = document.createDocumentFragment();
+          for (const line of lines) {
+            const p = document.createElement('p');
+            if (line.length > 0) p.textContent = line;
+            else p.appendChild(document.createElement('br'));
+            frag.appendChild(p);
+          }
+          ed.replaceChildren(frag);
+          ed.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+        }
+        await new Promise((r) => setTimeout(r, 200));
+        sendBtn = ${findSendBtnJsExpr} || sendBtn;
+      }
       if (sendBtn) {
         sendBtn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }));
         sendBtn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
@@ -1821,7 +1979,13 @@ export async function submitPromptOnly(cdp, sessionId, prompt) {
         })()`,
         { timeoutMs: 5000 }
       )
-      .catch(() => ({ stillInEditor: false, uq: beforeUserQueryCount ?? 0, resps: beforeCount, stop: false }));
+      .catch(() => ({
+        stillInEditor: true,
+        unknown: true,
+        uq: beforeUserQueryCount ?? 0,
+        resps: beforeCount,
+        stop: false,
+      }));
 
   let postState = await checkSubmitted();
   const didSubmit = (st) =>
@@ -1838,17 +2002,25 @@ export async function submitPromptOnly(cdp, sessionId, prompt) {
     }
   }
   if (!didSubmit(postState) && typeof cdp.call === "function") {
-    // Trusted CDP Enter fallback when synthetic JS click & mouse click fail on minimized background tabs
-    await cdp
+    // Trusted CDP Enter fallback when synthetic JS click & mouse click fail on minimized background tabs.
+    // Guard against duplicate Enter if checkSubmitted() threw transiently after the turn already cleared the editor.
+    const edFocus = await cdp
       .evalJs(
         sessionId,
-        `(() => { const ed = document.querySelector('rich-textarea div.ql-editor, rich-textarea [contenteditable="true"]'); ed?.focus(); return Boolean(ed); })()`,
+        `(() => {
+          const ed = document.querySelector('rich-textarea div.ql-editor, rich-textarea [contenteditable="true"]');
+          const hasText = Boolean(ed && (ed.textContent || '').trim().length > 0);
+          if (hasText) ed.focus();
+          return { ok: Boolean(ed), hasText };
+        })()`,
         { timeoutMs: 4000 }
       )
-      .catch(() => false);
-    await cdp.call("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 }, sessionId).catch(() => {});
-    await cdp.call("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 }, sessionId).catch(() => {});
-    await sleep(700);
+      .catch(() => ({ ok: false, hasText: false }));
+    if (edFocus?.hasText === true) {
+      await cdp.call("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 }, sessionId).catch(() => {});
+      await cdp.call("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 }, sessionId).catch(() => {});
+      await sleep(700);
+    }
   }
 
   return { beforeCount, beforeUserQueryCount, sent };
@@ -2095,10 +2267,7 @@ export async function waitForPromptResult(
       if (!triedSendRecovery && snap?.editorHasText && typeof cdp.clickElement === "function") {
         triedSendRecovery = true;
         await cdp
-          .clickElement(
-            sessionId,
-            `[...document.querySelectorAll('gem-icon-button.send-button button, button')].find((b) => { const r = b.getBoundingClientRect(); if (r.width <= 0 || r.height <= 0 || b.disabled || b.getAttribute('aria-disabled') === 'true') return false; const a = b.getAttribute('aria-label') || ''; const c = String(b.className || ''); if (/停止|Stop/i.test(a) || /stop-button|stop-icon/i.test(c)) return false; return /发送|Send|提交|Submit/i.test(a) || /send-button/.test(c) || Boolean(b.closest?.('gem-icon-button.send-button')); })`
-          )
+          .clickElement(sessionId, findSendButtonJsExpr())
           .catch(() => false);
         continue;
       }
@@ -2197,17 +2366,44 @@ export async function waitForPromptResult(
       };
     }
 
-    if (snap?.pageErrorBanner && !isGenerating) {
+    const curRespText = hasNewResp ? String(snap?.mc || lastText || "") : lastText;
+    const effectiveModelRefusal =
+      !snap?.pageErrorBanner && hasNewResp && !isGenerating && isModelRefusalResponse(curRespText)
+        ? curRespText.trim()
+        : null;
+    if (effectiveModelRefusal && !isGenerating) {
+      return {
+        status: "refused_response",
+        url: snap.url,
+        requiresUserAction: false,
+        retryHint: "Gemini returned a boilerplate refusal; try lowering thinking to 'medium', shortening/reframing the prompt, switching language (zh/en), or opening a fresh chat.",
+        responseCount: snap.respCount || 0,
+        responseChars: curRespText.length,
+        responseText: curRespText,
+        subagents: lastSubagents,
+        autoApprovedCards,
+        note: `Gemini Web returned a boilerplate refusal: ${effectiveModelRefusal}`,
+      };
+    }
+    const effectiveModelError = !snap?.pageErrorBanner && hasNewResp && !isGenerating && isModelErrorResponse(curRespText) ? curRespText.trim() : null;
+    const effectivePageError = snap?.pageErrorBanner || effectiveModelError;
+    if (effectivePageError && !isGenerating) {
       return {
         status: "page_error",
         url: snap.url,
-        pageErrorBanner: snap.pageErrorBanner,
+        pageErrorBanner: effectivePageError,
+        requiresUserAction: false,
+        ...(effectiveModelError
+          ? { uiFlagHint: "An orange flag icon (⚑) in Gemini's sidebar marks a failed/aborted turn — it does NOT require manual approval." }
+          : {}),
         responseCount: snap.respCount || 0,
-        responseChars: lastText.length,
-        responseText: lastText,
+        responseChars: curRespText.length,
+        responseText: curRespText,
         subagents: lastSubagents,
         autoApprovedCards,
-        note: `Gemini Web displayed a system/network error banner: ${snap.pageErrorBanner}`,
+        note: effectiveModelError
+          ? `Gemini Web returned a standalone error response: ${effectiveModelError}. Consider retrying in a fresh Task thread and/or splitting oversized >2MB / >100-file zip packs.`
+          : `Gemini Web displayed a system/network error banner: ${snap.pageErrorBanner}`,
       };
     }
 
@@ -2407,7 +2603,23 @@ async function clickDeepResearchStartButton(cdp, sessionId) {
         const all = [...document.querySelectorAll('button')].filter(matchBtn);
         btn = all[all.length - 1] || null;
       }
-      if (!btn) return { ok: false, reason: 'Start research button not visible or already disabled', beforeRespCount };
+      if (!btn) {
+        const stop = ${findStopButtonJsExpr()};
+        const latestText = String(latest?.innerText || '').trim();
+        const isDrActive = /\\u6b63\\u5728\\u7814\\u7a76|\\u6b63\\u5728\\u521b\\u5efa\\u62a5\\u544a|\\u6b63\\u5728\\u641c\\u7d22\\u7f51\\u7ad9|\\bResearching\\b|\\bStarting research\\b|\\bCreating report\\b|\\bSearching websites\\b/i.test(latestText);
+        const alreadyStarted = Boolean(stop || isDrActive);
+        return {
+          ok: false,
+          alreadyStarted,
+          hasStop: Boolean(stop),
+          isDrActive,
+          reason: alreadyStarted
+            ? 'Deep Research is already running (Start research button hidden)'
+            : 'Start research button not visible or already disabled',
+          beforeRespCount,
+          url: location.href,
+        };
+      }
       btn.click();
       return { ok: true, label: (btn.textContent || '').trim(), beforeRespCount, url: location.href };
     })()`
@@ -2415,6 +2627,34 @@ async function clickDeepResearchStartButton(cdp, sessionId) {
 }
 
 export const DEFAULT_NEW_CHAT_PACING_MS = 50000;
+export const DEFAULT_TASK_CONCURRENCY_WARN_AT = 3;
+export const DEFAULT_MAX_CONCURRENT_TASKS = 4;
+
+export function resolveTaskConcurrencyWarnAt(override = undefined, { env = process.env, config = null } = {}) {
+  const cfg = config || loadConfigSync();
+  const raw =
+    override !== undefined && override !== null
+      ? override
+      : env?.GWB_TASK_CONCURRENCY_WARN_AT !== undefined && env.GWB_TASK_CONCURRENCY_WARN_AT !== ""
+        ? env.GWB_TASK_CONCURRENCY_WARN_AT
+        : cfg?.taskConcurrencyWarnAt;
+  const n = Number(raw);
+  if (Number.isFinite(n) && n >= 0) return Math.round(n);
+  return DEFAULT_TASK_CONCURRENCY_WARN_AT;
+}
+
+export function resolveMaxConcurrentTasks(override = undefined, { env = process.env, config = null } = {}) {
+  const cfg = config || loadConfigSync();
+  const raw =
+    override !== undefined && override !== null
+      ? override
+      : env?.GWB_MAX_CONCURRENT_TASKS !== undefined && env.GWB_MAX_CONCURRENT_TASKS !== ""
+        ? env.GWB_MAX_CONCURRENT_TASKS
+        : cfg?.maxConcurrentTasks;
+  const n = Number(raw);
+  if (Number.isFinite(n) && n >= 0) return Math.round(n);
+  return DEFAULT_MAX_CONCURRENT_TASKS;
+}
 
 export function resolveNewChatPacingMs(overrideMs = undefined, { env = process.env, config = null } = {}) {
   const raw =
@@ -2443,12 +2683,14 @@ export async function runGeminiWeb({
   files = [],
   wait = true,
   timeoutMs = 240000,
+  deadlineAtMs = null,
   uploadTimeoutMs = undefined,
   autoApprove = undefined,
   autoConfirmDeepResearch = false,
   waitForReset = false,
   maxResetWaitMs = 90 * 60 * 1000,
   ignoreCooldown = false,
+  allowOverConcurrency = false,
   keepTabOpen = true,
   agent = "bridge",
   _tabKey = null,
@@ -2521,6 +2763,67 @@ export async function runGeminiWeb({
           recovery,
           note: `Gemini Web quota cooldown is active until ${activeCd.resetTimeText || activeCd.resetAtIso} (${retryAfterSec}s remaining). Re-run after reset or pass waitForReset=true (--wait-for-reset) to auto-sleep and resume.`,
         };
+      }
+    }
+  }
+
+  // Global cross-chat heavy-job concurrency guard (counts active Carbon Tasks + active Deep Researches
+  // because both draw from the same 5h rolling compute quota and account orchestration queue).
+  const isHeavyJobLaunch = isNewSessionLaunch && (mode === "task" || tool === "deep_research");
+  let concurrencyWarning = null;
+  let activeTaskCount = null;
+  let activeDrCount = null;
+  let activeHeavyCount = null;
+  if (isHeavyJobLaunch) {
+    const probeCdp = await CdpClient.acquire().catch(() => null);
+    if (probeCdp) {
+      try {
+        const hasHeavy = typeof probeCdp.countActiveHeavyGeminiJobs === "function";
+        const hasTask = typeof probeCdp.countActiveGeminiTasks === "function";
+        if (hasHeavy || hasTask) {
+          const allSessions = await listSessions().catch(() => []);
+          const taskSessionKeys = new Set(
+            allSessions.filter((s) => s?.mode === "task" && s?.key).map((s) => s.key)
+          );
+          const drSessionKeys = new Set(
+            allSessions.filter((s) => s?.tool === "deep_research" && s?.key).map((s) => s.key)
+          );
+          const active = hasHeavy
+            ? await probeCdp.countActiveHeavyGeminiJobs({ excludeTabKey: tabKey, taskSessionKeys, drSessionKeys }).catch(() => null)
+            : await probeCdp.countActiveGeminiTasks({ excludeTabKey: tabKey, taskSessionKeys }).catch(() => null);
+          if (active && typeof active.count === "number") {
+            activeHeavyCount = active.count;
+            activeTaskCount = Number(active.taskCount ?? active.count) || 0;
+            activeDrCount = Number(active.drCount ?? 0) || 0;
+            const maxJobs = resolveMaxConcurrentTasks();
+            const warnAt = resolveTaskConcurrencyWarnAt();
+            const unknownCount = Number(active.unknownCount || 0) || 0;
+            const breakdown = `${activeTaskCount} Task + ${activeDrCount} Deep Research${unknownCount > 0 ? ` (${unknownCount} probe-timeout counted conservatively)` : ""}`;
+            if (maxJobs > 0 && active.count >= maxJobs && !allowOverConcurrency) {
+              const activeList = active.items.map((it) => `${it.sessionKey}(${it.kind === "deep_research" ? "DR" : "Task"})`).join(", ");
+              return {
+                ok: false,
+                status: "concurrency_limited",
+                temporary: Boolean(temporary),
+                sessionKey: temporary ? null : sessionKey,
+                url: preTargetUrl,
+                activeTaskCount,
+                activeDrCount,
+                activeHeavyCount,
+                maxConcurrentTasks: maxJobs,
+                activeTasks: active.items,
+                concurrencyWarning: `Global active heavy-job limit reached (${active.count}/${maxJobs}: ${breakdown}): ${activeList}`,
+                note: `Blocked new ${tool === "deep_research" ? "Deep Research" : "Task"} launch because ${active.count} heavy job(s) are already running across conversations (${breakdown}, limit=${maxJobs}: ${activeList}). Both share the same 5h compute pool. Wait for one to finish, pass allowOverConcurrency=true to override once, or run \`gwb config set maxConcurrentTasks <n>\` (0 disables cap).`,
+              };
+            }
+            if (warnAt > 0 && active.count >= warnAt) {
+              const activeList = active.items.map((it) => `${it.sessionKey}(${it.kind === "deep_research" ? "DR" : "Task"})`).join(", ");
+              concurrencyWarning = `${active.count} active heavy job(s) are already running across conversations (${breakdown}: ${activeList}). Recommended: 1 Task with 3–4 subagents, OR 2–3 Tasks with <=2 subagents each, and Task + DR <= 4.`;
+            }
+          }
+        }
+      } finally {
+        await probeCdp.release().catch(() => {});
       }
     }
   }
@@ -2749,15 +3052,27 @@ export async function runGeminiWeb({
         : null;
 
     const shouldAutoConfirmDr = Boolean(autoConfirmDeepResearch && tool === "deep_research" && !temporary);
+    const initialWaitTimeoutMs = computeRemainingWaitMs(
+      shouldAutoConfirmDr && !wait ? Math.min(timeoutMs, 240000) : timeoutMs,
+      deadlineAtMs
+    );
+    const budgetExhaustedBeforeWait = Boolean(deadlineAtMs && (wait || shouldAutoConfirmDr) && initialWaitTimeoutMs <= 0);
     let runRes = await waitForPromptResult(cdp, sessionId, beforeCount, {
-      wait: temporary ? true : shouldAutoConfirmDr ? true : wait,
+      wait: budgetExhaustedBeforeWait ? false : temporary ? true : shouldAutoConfirmDr ? true : wait,
       isContinuing,
       beforeUserQueryCount,
       onUrlAssigned,
-      timeoutMs: shouldAutoConfirmDr && !wait ? Math.min(timeoutMs, 240000) : timeoutMs,
+      timeoutMs: initialWaitTimeoutMs > 0 ? initialWaitTimeoutMs : 15000,
       autoApprove,
       sessionKey: temporary ? null : sessionKey,
     });
+    if (budgetExhaustedBeforeWait && runRes.status === "submitted") {
+      runRes = {
+        ...runRes,
+        status: "timeout",
+        note: "MCP sync wait budget exhausted during pacing/upload; request was submitted and remains active on Gemini Web.",
+      };
+    }
 
     let autoConfirmedDeepResearch = false;
     let effectiveMinResponses = initialMinResponses;
@@ -2780,19 +3095,22 @@ export async function runGeminiWeb({
             updatedBy: agent,
           }).catch(() => {});
         }
-        if (!wait) {
+        const drSyncWaitMs = computeRemainingWaitMs(timeoutMs, deadlineAtMs);
+        if (!wait || (deadlineAtMs && drSyncWaitMs <= 0)) {
           runRes = {
             ...runRes,
             status: "deep_research_started",
             url: clicked.url || runRes.url,
             responseCount: drBeforeCount,
-            note: "Deep Research plan auto-confirmed and started.",
+            note: !wait
+              ? "Deep Research plan auto-confirmed and started."
+              : "Deep Research plan auto-confirmed and started (handed off cleanly before MCP 180s RPC timeout).",
           };
         } else {
           runRes = await waitForPromptResult(cdp, sessionId, drBeforeCount, {
             wait: true,
             isContinuing: true,
-            timeoutMs,
+            timeoutMs: drSyncWaitMs > 0 ? drSyncWaitMs : timeoutMs,
             autoApprove,
             sessionKey: temporary ? null : sessionKey,
           });
@@ -2810,8 +3128,13 @@ export async function runGeminiWeb({
         : rawFinalUrl;
     const urlPending = !GEMINI_THREAD_URL_RE.test(finalUrl);
     const minResponses = effectiveMinResponses;
+    const isPending = runRes.status === "submitted" || runRes.status === "timeout" || runRes.status === "deep_research_started";
     const shouldSaveSession = Boolean(
-      sessionKey && !temporary && runRes.status !== "submit_failed" && runRes.status !== "rate_limited"
+      sessionKey &&
+        !temporary &&
+        runRes.status !== "submit_failed" &&
+        runRes.status !== "rate_limited" &&
+        (hasPermanentThreadUrl || existingHasPermanentUrl || isPending)
     );
     if (!shouldSaveSession && sessionKey && !temporary && !existingSession) {
       await deleteSession(sessionKey).catch(() => {});
@@ -2839,8 +3162,6 @@ export async function runGeminiWeb({
     if (savedSession) {
       savedSession.key = savedSession.key || sessionKey;
     }
-
-    const isPending = runRes.status === "submitted" || runRes.status === "timeout" || runRes.status === "deep_research_started";
     const waitCommand = isPending
       ? buildWaitCommandHint({ sessionKey: temporary ? null : sessionKey, url: finalUrl, minResponses })
       : null;
@@ -2872,6 +3193,10 @@ export async function runGeminiWeb({
       autoConfirmedDeepResearch,
       pacingWaitMs,
       resetWaitedMs,
+      ...(activeTaskCount !== null ? { activeTaskCount } : {}),
+      ...(activeDrCount !== null ? { activeDrCount } : {}),
+      ...(activeHeavyCount !== null ? { activeHeavyCount } : {}),
+      ...(concurrencyWarning ? { concurrencyWarning } : {}),
       modeSelection: modeRes,
       modelSelection: modelRes,
       toolSelection: toolRes,
@@ -2916,7 +3241,7 @@ export async function runGeminiWeb({
 /**
  * Click the "开始研究 / Start research" button on a Deep Research plan page and wait for the report.
  */
-export async function confirmDeepResearchPlan({ sessionKey, conversationUrl, wait = true, timeoutMs = 420000 }) {
+export async function confirmDeepResearchPlan({ sessionKey, conversationUrl, wait = true, timeoutMs = 420000, deadlineAtMs = null }) {
   const existing = sessionKey ? await getSession(sessionKey) : null;
   const url = conversationUrl || existing?.url;
   if (!url) throw new BridgeError("INVALID_ARGUMENT", "Provide conversationUrl or a saved sessionKey");
@@ -2954,12 +3279,13 @@ export async function confirmDeepResearchPlan({ sessionKey, conversationUrl, wai
 
       return clickDeepResearchStartButton(cdp, sessionId);
     });
-    if (!clicked?.ok) {
+    if (!clicked?.ok && !clicked?.alreadyStarted) {
       return { ok: false, status: "button_not_found", url, reason: clicked?.reason };
     }
+    const wasAlreadyStarted = Boolean(!clicked?.ok && clicked?.alreadyStarted);
     const finalUrl = clicked.url || url;
     const beforeRespCount = Number(clicked.beforeRespCount) || 0;
-    const minResponses = Math.max(2, beforeRespCount + 1);
+    const minResponses = wasAlreadyStarted ? Math.max(1, beforeRespCount) : Math.max(2, beforeRespCount + 1);
     const waitCommand = buildWaitCommandHint({ sessionKey, url: finalUrl, minResponses });
     if (sessionKey) {
       await upsertSession(sessionKey, {
@@ -2972,15 +3298,29 @@ export async function confirmDeepResearchPlan({ sessionKey, conversationUrl, wai
     if (!wait) {
       return {
         ok: true,
+        status: wasAlreadyStarted ? "already_started" : "started",
+        url: finalUrl,
+        beforeRespCount,
+        minResponses,
+        waitCommand,
+        note: wasAlreadyStarted
+          ? `Deep Research was already running. Wait at 0 LLM tokens by running \`${waitCommand} --out "<report.md>" --notify\` in a background shell command.`
+          : `Deep Research started. Wait at 0 LLM tokens by running \`${waitCommand} --out "<report.md>" --notify\` in a background shell command.`,
+      };
+    }
+    const remainingDrWaitMs = computeRemainingWaitMs(timeoutMs, deadlineAtMs);
+    if (wait && deadlineAtMs && remainingDrWaitMs <= 0) {
+      return {
+        ok: true,
         status: "started",
         url: finalUrl,
         beforeRespCount,
         minResponses,
         waitCommand,
-        note: `Deep Research started. Wait at 0 LLM tokens by running \`${waitCommand} --out "<report.md>" --notify\` in a background shell command.`,
+        note: `Deep Research started (MCP sync wait budget exhausted before polling). Resume at 0 LLM tokens with \`${waitCommand} --out "<report.md>" --notify\`.`,
       };
     }
-    const deadline = Date.now() + timeoutMs;
+    const deadline = Date.now() + (remainingDrWaitMs > 0 ? remainingDrWaitMs : timeoutMs);
     let drIdleRlTicks = 0;
     while (Date.now() < deadline) {
       await sleep(5000);
@@ -3297,6 +3637,28 @@ export async function reloadGeminiTab({ sessionKey = null, conversationUrl = nul
   }
 }
 
+export function confirmCancelDeepResearchJsExpr() {
+  return `(() => {
+    const vis = (el) => {
+      if (!el || typeof el.getBoundingClientRect !== 'function') return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+    const dlgs = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], mat-dialog-container, .cdk-overlay-pane')].filter(vis);
+    const dlg = dlgs.find((d) => /要取消研究|取消这项研究|Cancel (?:this )?research/i.test(d.innerText || d.textContent || ''));
+    if (!dlg) return { confirmed: false };
+    const btn = [...dlg.querySelectorAll('button')].find((b) => {
+      if (!vis(b) || b.disabled || b.getAttribute?.('aria-disabled') === 'true') return false;
+      const t = (b.innerText || b.textContent || '').trim();
+      return /^(?:是[，,]?\\s*取消|确认取消|取消研究|Yes,?\\s*cancel|Cancel research)$/i.test(t);
+    });
+    if (!btn) return { confirmed: false };
+    const label = (btn.innerText || btn.textContent || '').trim();
+    btn.click();
+    return { confirmed: true, label };
+  })()`;
+}
+
 /**
  * Click the visible Stop / 停止 button on an active Gemini conversation to pause a stalled generation safely.
  */
@@ -3329,7 +3691,12 @@ export async function stopGeminiGeneration({ sessionKey = null, conversationUrl 
         })()`,
         { timeoutMs: 10000 }
       );
+      let confirmedCancelResearch = false;
       if (clickRes?.stopped) {
+        // Deep Research pops a secondary "要取消研究吗？ / Cancel research?" confirmation modal after clicking Stop.
+        await sleep(350);
+        const cancelConfirm = await cdp.evalJs(sessionId, confirmCancelDeepResearchJsExpr(), { timeoutMs: 5000 }).catch(() => null);
+        confirmedCancelResearch = Boolean(cancelConfirm?.confirmed);
         // Wait for the Stop button to finish tearing down so an immediate follow-up `gwb gemini` hits a clean composer
         await cdp
           .waitForCondition(
@@ -3340,7 +3707,7 @@ export async function stopGeminiGeneration({ sessionKey = null, conversationUrl 
           .catch(() => {});
         await sleep(500);
       }
-      return { ok: true, ...clickRes };
+      return { ok: true, ...clickRes, ...(confirmedCancelResearch ? { confirmedCancelResearch: true } : {}) };
     });
   } finally {
     await cdp.release();
@@ -3535,6 +3902,10 @@ export async function waitForGeminiSession({
   pollMs = 4000,
   maxPollMs = 15000,
   stallTimeoutMs = 900000,
+  taskZeroCharStallMs = 9 * 60 * 1000,
+  drHardStallMs = 45 * 60 * 1000,
+  drEmptyStallMs = 20 * 60 * 1000,
+  drChartStallMs = 25 * 60 * 1000,
   stallReloadMs = undefined,
   stallRecheckMs = 60000,
   maxStallReloadRetries = undefined,
@@ -3586,6 +3957,10 @@ export async function waitForGeminiSession({
   const startMs = nowFn();
   const deadline = startMs + Math.max(5000, Number(timeoutMs) || 3600000);
   const stallLimit = Number(stallTimeoutMs) || 0;
+  const taskZeroCharLimit = taskZeroCharStallMs === 0 ? 0 : Math.max(0, Number(taskZeroCharStallMs) || 9 * 60 * 1000);
+  const drHardLimit = drHardStallMs === 0 ? 0 : Math.max(0, Number(drHardStallMs) || 45 * 60 * 1000);
+  const drEmptyLimit = drEmptyStallMs === 0 ? 0 : Math.max(0, Number(drEmptyStallMs) || 20 * 60 * 1000);
+  const drChartLimit = drChartStallMs === 0 ? 0 : Math.max(0, Number(drChartStallMs) || 25 * 60 * 1000);
   const earlyReloadLimit =
     stallReloadMs !== undefined && stallReloadMs !== null
       ? Math.max(0, Number(stallReloadMs) || 0)
@@ -3737,6 +4112,10 @@ export async function waitForGeminiSession({
       confirmationSnippet: extra.confirmationCards?.[0]?.snippet || null,
       autoApprovedCards,
       autoStopped: Boolean(extra.autoStopped),
+      ...(extra.drStuck ? { drStuck: true, drChartPhase: Boolean(extra.drChartPhase) } : {}),
+      ...(extra.requiresUserAction !== undefined ? { requiresUserAction: Boolean(extra.requiresUserAction) } : {}),
+      ...(extra.retryHint ? { retryHint: extra.retryHint } : {}),
+      ...(extra.uiFlagHint ? { uiFlagHint: extra.uiFlagHint } : {}),
       pageErrorRetries,
       stallReloadAttempts,
       rateLimitBanner: rlBanner,
@@ -3971,7 +4350,25 @@ export async function waitForGeminiSession({
         });
       }
 
-      if (snap.pageErrorBanner && !isGenerating) {
+      const effectiveModelRefusal =
+        !snap.pageErrorBanner && hasNewResp && !isGenerating && !subagents.running && isModelRefusalResponse(respText)
+          ? respText.trim()
+          : null;
+      if (effectiveModelRefusal && !isGenerating) {
+        return finalize("refused_response", {
+          requiresUserAction: false,
+          retryHint: "Gemini returned a boilerplate refusal; try lowering thinking to 'medium', shortening/reframing the prompt, switching language (zh/en), or opening a fresh chat.",
+          responseText: respText,
+          note: `Gemini Web returned a boilerplate refusal: ${effectiveModelRefusal}`,
+        });
+      }
+
+      const effectiveModelError =
+        !snap.pageErrorBanner && hasNewResp && !isGenerating && !subagents.running && isModelErrorResponse(respText)
+          ? respText.trim()
+          : null;
+      const effectivePageError = snap.pageErrorBanner || effectiveModelError;
+      if (effectivePageError && !isGenerating) {
         if (pageErrorRetries < maxPageRetries && typeof retryFn === "function") {
           const retryRes = await retryFn({
             sessionKey,
@@ -3988,19 +4385,28 @@ export async function waitForGeminiSession({
                 state: "retrying_page_error",
                 attempt: pageErrorRetries,
                 maxAttempts: maxPageRetries,
-                error: snap.pageErrorBanner,
+                error: effectivePageError,
               });
             }
             await sleepAbortable(minInterval, signal, sleepFn);
             continue;
           }
         }
+        const retryAdvice = effectiveModelError
+          ? " Consider retrying in a fresh Task thread and/or splitting oversized >2MB / >100-file zip packs."
+          : "";
         return finalize("page_error", {
-          pageErrorBanner: snap.pageErrorBanner,
+          pageErrorBanner: effectivePageError,
+          requiresUserAction: false,
+          ...(effectiveModelError
+            ? { uiFlagHint: "An orange flag icon (⚑) in Gemini's sidebar marks a failed/aborted turn — it does NOT require manual approval." }
+            : {}),
           note:
             pageErrorRetries > 0
-              ? `Gemini Web still displayed a system/network error banner after ${pageErrorRetries} automatic retry attempt(s): ${snap.pageErrorBanner}`
-              : `Gemini Web displayed a system/network error banner: ${snap.pageErrorBanner}`,
+              ? `Gemini Web still returned an error after ${pageErrorRetries} automatic retry attempt(s): ${effectivePageError}.${retryAdvice}`
+              : effectiveModelError
+                ? `Gemini Web returned a standalone error response: ${effectiveModelError}.${retryAdvice}`
+                : `Gemini Web displayed a system/network error banner: ${snap.pageErrorBanner}`,
         });
       }
 
@@ -4046,15 +4452,27 @@ export async function waitForGeminiSession({
       const drActive = Boolean(
         snap.isDeepResearchActive || isDeepResearchActiveText(respText) || isDeepResearchActiveText(snap.activitySnippet || "")
       );
+      const subagentsRunning = Boolean(subagents?.running);
       const silentElapsedSinceReload = now - Math.max(lastActivityAt, lastEarlyReloadAt || 0);
       const effectiveEarlyReloadLimit =
-        drActive && (stallReloadMs === undefined || stallReloadMs === null)
+        (drActive || subagentsRunning) && (stallReloadMs === undefined || stallReloadMs === null)
           ? Math.max(earlyReloadLimit, 600000)
           : earlyReloadLimit;
       const effectiveMaxEarlyReloads = drActive ? Math.max(maxStallReloads, 3) : maxStallReloads;
 
+      const isStuckAtZeroChars =
+        !drActive &&
+        !subagentsRunning &&
+        isGenerating &&
+        respLen === 0 &&
+        (!snap.planStep || /^(?:开始使用|Getting started)$/i.test(String(snap.planStep || "").trim()));
+      const effectiveStallLimit =
+        stallLimit > 0 && isStuckAtZeroChars && taskZeroCharLimit > 0
+          ? Math.min(stallLimit, taskZeroCharLimit)
+          : stallLimit;
+
       // Non-destructive early SSE refresh: recover background-tab DOM freezes (e.g. chars=0 while cloud finished)
-      // in ~4 minutes for Chat/Task (or ~10 minutes, capped at 3x, for active Deep Research) without arming auto-Stop.
+      // in ~4 minutes for Chat/Task (or ~10 minutes for active Deep Research / running subagents) without arming auto-Stop.
       const shouldEarlyReload =
         effectiveEarlyReloadLimit > 0 &&
         stallReloadedAt === null &&
@@ -4062,7 +4480,7 @@ export async function waitForGeminiSession({
         isGenerating &&
         silentElapsedSinceReload >= effectiveEarlyReloadLimit &&
         stallReloadAttempts < effectiveMaxEarlyReloads &&
-        (drActive || stallLimit <= 0 || now - lastActivityAt < stallLimit);
+        (drActive || effectiveStallLimit <= 0 || now - lastActivityAt < effectiveStallLimit);
 
       if (shouldEarlyReload) {
         const reloadRes = await reloadFn({
@@ -4088,11 +4506,43 @@ export async function waitForGeminiSession({
       }
 
       const stallWaitExceeded =
-        stallLimit > 0 &&
+        effectiveStallLimit > 0 &&
         !drActive &&
         (stallReloadedAt !== null
           ? now - stallReloadedAt >= stallRecheck
-          : now - lastActivityAt >= stallLimit);
+          : now - lastActivityAt >= effectiveStallLimit);
+
+      const drInChartPhase = Boolean(
+        drActive &&
+          (isDeepResearchChartPhaseText(respText) ||
+            isDeepResearchChartPhaseText(snap.activitySnippet || "") ||
+            isDeepResearchChartPhaseText(snap.planStep || ""))
+      );
+      const drLooksEmpty = drActive && !drInChartPhase && respLen < 200;
+      const baseDrLimit = drInChartPhase
+        ? drChartLimit > 0 && drHardLimit > 0
+          ? Math.min(drChartLimit, drHardLimit)
+          : drChartLimit || drHardLimit
+        : drHardLimit;
+      const effectiveDrStallLimit =
+        drLooksEmpty && drEmptyLimit > 0 && baseDrLimit > 0
+          ? Math.min(baseDrLimit, drEmptyLimit)
+          : baseDrLimit;
+      const drHardStallExceeded = Boolean(
+        drActive &&
+          effectiveDrStallLimit > 0 &&
+          stallReloadAttempts >= effectiveMaxEarlyReloads &&
+          now - lastActivityAt >= effectiveDrStallLimit
+      );
+
+      if (drHardStallExceeded) {
+        return finalize("stalled", {
+          autoStopped: false,
+          drStuck: true,
+          drChartPhase: drInChartPhase,
+          note: `Deep Research showed no progress for ${Math.round((now - lastActivityAt) / 1000)}s${drInChartPhase ? " during chart generation" : ""} even after ${stallReloadAttempts} silent tab reload(s). Auto-Stop was skipped to protect legitimate slow research; inspect the conversation and stop/restart if frozen.`,
+        });
+      }
 
       if (stallWaitExceeded) {
         if (stallReloadedAt === null && stallReloadAttempts < maxStallReloads && typeof reloadFn === "function") {
@@ -4431,6 +4881,7 @@ export async function confirmGeminiTaskCard({
   cardIndex = 0,
   wait = false,
   timeoutMs = 240000,
+  deadlineAtMs = null,
   autoApprove = undefined,
 } = {}) {
   const normDecision = String(decision || "allow").toLowerCase();
@@ -4516,9 +4967,21 @@ export async function confirmGeminiTaskCard({
     if (!outcome.ok || !wait || normDecision !== "allow") {
       return outcome;
     }
+    const remainingConfirmWaitMs = computeRemainingWaitMs(timeoutMs, deadlineAtMs);
+    if (deadlineAtMs && remainingConfirmWaitMs <= 0) {
+      return {
+        ...outcome,
+        waitResult: {
+          status: "timeout",
+          url: outcome.url,
+          responseText: "",
+          note: "MCP sync wait budget exhausted after confirming Task card; Task continues running on Gemini Web.",
+        },
+      };
+    }
     const runRes = await waitForPromptResult(cdp, sessionId, beforeCount, {
       wait: true,
-      timeoutMs,
+      timeoutMs: remainingConfirmWaitMs > 0 ? remainingConfirmWaitMs : timeoutMs,
       autoApprove,
       sessionKey: sessionKey || null,
     });

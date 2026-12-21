@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "GWB Auto Tab Group",
+  "version": "1.0.2",
+  "description": "Silently groups Google Web Bridge background tabs (about:blank#gwb-*) into a collapsed 'GWB' tab group and prevents Memory Saver discarding.",
+  "permissions": [
+    "tabs",
+    "tabGroups"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  }
+}
