@@ -9,7 +9,7 @@ import { getSession, recordSurfaceAction, upsertSession, waitForSurfacePacing } 
 
 const FLOW_HOME = "https://flow.google.com/";
 
-const TRIGGER_BTN_SEL = 'button[aria-label="设置触发器"], button[aria-label*="Settings" i], button.settings-trigger-button';
+const TRIGGER_BTN_SEL = 'button.settings-trigger-button, button[aria-label="设置触发器"]';
 const DOWNLOAD_BTN_SEL = 'button[aria-label="下载媒体内容"], button[aria-label*="Download" i]';
 const IMG_TILE_SEL = 'img[alt="显示用户图片的图块"], img[alt*="user image" i], img[src*="/asb/"]';
 
@@ -175,17 +175,82 @@ export async function inspectFlow({ projectUrl = null, sessionKey = null } = {})
   });
 }
 
+async function dismissWalkthroughAndEnsureDirectMode(cdp, sessionId, { kind = "image", videoMode = "ingredients" } = {}) {
+  const cmd = kind === "video" ? (videoMode === "frames" ? "/animate" : "/video") : "/image";
+  await cdp.evalJs(
+    sessionId,
+    `(async () => {
+      const vis = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+      // Dismiss Dec 2026 onboarding walkthrough overlay if blocking clicks
+      const skipBtn = [...document.querySelectorAll('.walkthrough-dialog button, button.walkthrough-action-button')].find(
+        (b) => vis(b) && /跳过|Skip/i.test((b.innerText || '').trim())
+      );
+      if (skipBtn) {
+        skipBtn.click();
+        await new Promise((r) => setTimeout(r, 450));
+      }
+      const trig = document.querySelector('${TRIGGER_BTN_SEL}');
+      const curTrigTxt = trig && vis(trig) ? (trig.innerText || '') : '';
+      const alreadyVideo = /Omni|Veo|秒|sec/i.test(curTrigTxt);
+      const alreadyImage = /Nano Banana|1K|2K/i.test(curTrigTxt);
+      if (trig && vis(trig)) {
+        if ((${JSON.stringify(kind)} === 'video' && alreadyVideo) || (${JSON.stringify(kind)} === 'image' && alreadyImage)) {
+          return { ok: true, mode: 'already-direct' };
+        }
+      }
+      // Switch via slash command (/image, /video, /animate) in Flow's Agent-default prompt box
+      const pm = document.querySelector('flow-base-prompt-box .ProseMirror, .ProseMirror');
+      if (!pm) return { ok: false, reason: 'no ProseMirror box' };
+      const rmCmd = document.querySelector('button[aria-label="移除命令"], button[aria-label*="Remove command" i]');
+      if (rmCmd && vis(rmCmd)) {
+        rmCmd.click();
+        await new Promise((r) => setTimeout(r, 300));
+      }
+      const clr = document.querySelector('button[aria-label="清除提示"], button[aria-label*="Clear prompt" i]');
+      if (clr && vis(clr)) {
+        clr.click();
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      pm.focus();
+      document.execCommand('selectAll', false);
+      document.execCommand('insertText', false, '/');
+      await new Promise((r) => setTimeout(r, 550));
+      const item = [...document.querySelectorAll('[role="menuitem"], [role="option"], .cdk-overlay-pane button, .cdk-overlay-pane li')].find(
+        (el) => vis(el) && (el.innerText || '').includes(${JSON.stringify(cmd)})
+      );
+      if (!item) {
+        document.execCommand('selectAll', false);
+        document.execCommand('delete', false);
+        return { ok: false, reason: 'slash command not found: ' + ${JSON.stringify(cmd)} };
+      }
+      item.click();
+      await new Promise((r) => setTimeout(r, 700));
+      return { ok: true, mode: 'slash', cmd: ${JSON.stringify(cmd)} };
+    })()`
+  );
+}
+
 async function configureFlowSettings(cdp, sessionId, opts) {
+  await dismissWalkthroughAndEnsureDirectMode(cdp, sessionId, { kind: opts.kind, videoMode: opts.videoMode });
   const alreadyOpen = await cdp.evalJs(
     sessionId,
     `[...document.querySelectorAll('button[role="radio"]')].some((b) => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0; })`
   );
   if (!alreadyOpen) {
-    const opened = await cdp.clickElement(sessionId, `document.querySelector('${TRIGGER_BTN_SEL}')`);
+    const opened = await cdp.evalJs(
+      sessionId,
+      `(() => {
+        const vis = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+        const btn = [...document.querySelectorAll('${TRIGGER_BTN_SEL}')].find(vis);
+        if (!btn) return false;
+        btn.click();
+        return true;
+      })()`
+    );
     if (!opened) {
       return { ok: false, reason: "Flow settings trigger button not found" };
     }
-    await sleep(500);
+    await sleep(550);
   }
 
   const res = await cdp.evalJs(
@@ -254,13 +319,23 @@ async function configureFlowSettings(cdp, sessionId, opts) {
         if (opts.durationSec) {
           const durInput = document.querySelector('input[aria-label="时长"], input[aria-label*="Duration" i]');
           if (durInput) {
+            const minV = Number(durInput.min);
+            const maxV = Number(durInput.max);
+            const curV = Number(durInput.value);
+            const durTextMatch = (document.querySelector('.cdk-overlay-pane')?.innerText || '').match(/时长\\s*(\\d+)\\s*秒|Duration\\s*(\\d+)\\s*s/i);
+            const shownSec = durTextMatch ? Number(durTextMatch[1] || durTextMatch[2]) : null;
+            const offset = (shownSec !== null && Number.isFinite(curV)) ? (shownSec - curV) : (minV === 0 ? 3 : 0);
+            let targetVal = Number(opts.durationSec) - offset;
+            if (Number.isFinite(minV)) targetVal = Math.max(minV, targetVal);
+            if (Number.isFinite(maxV)) targetVal = Math.min(maxV, targetVal);
             const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
-            if (setter) setter.call(durInput, String(opts.durationSec));
-            else durInput.value = String(opts.durationSec);
+            if (setter) setter.call(durInput, String(targetVal));
+            else durInput.value = String(targetVal);
             durInput.dispatchEvent(new Event('input', { bubbles: true }));
             durInput.dispatchEvent(new Event('change', { bubbles: true }));
-            await new Promise((r) => setTimeout(r, 250));
-            applied.durationSec = durInput.value;
+            await new Promise((r) => setTimeout(r, 300));
+            applied.durationSec = opts.durationSec;
+            applied.durationSliderVal = durInput.value;
           }
         }
       } else {
@@ -339,13 +414,13 @@ async function attachFlowRefImages(cdp, sessionId, refImages) {
 }
 
 async function submitFlowPrompt(cdp, sessionId, prompt) {
-  return cdp.evalJs(
+  const prep = await cdp.evalJs(
     sessionId,
     `(async () => {
       const vis = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
       const box = [...document.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"]')]
         .filter(vis)
-        .find((el) => /您希望创作什么|描述要保留的内容|What would you like to create|Describe|prompt/i.test((el.getAttribute('placeholder') || el.getAttribute('aria-label') || el.getAttribute('data-placeholder') || el.parentElement?.innerText || '')));
+        .find((el) => /您希望创作什么|描述要保留的内容|请描述图片内容|请描述视频内容|描述您的目标|What would you like to create|Describe|prompt/i.test((el.getAttribute('placeholder') || el.getAttribute('aria-label') || el.getAttribute('data-placeholder') || el.parentElement?.innerText || '')));
       const target = box || [...document.querySelectorAll('textarea, [contenteditable="true"]')].filter(vis).pop();
       if (!target) return { ok: false, reason: 'Flow prompt input not found' };
 
@@ -364,16 +439,41 @@ async function submitFlowPrompt(cdp, sessionId, prompt) {
         sel.addRange(r);
         document.execCommand('insertText', false, ${JSON.stringify(prompt)});
       }
-      await new Promise((r) => setTimeout(r, 450));
+      await new Promise((r) => setTimeout(r, 500));
 
-      const goBtn = document.querySelector('button[aria-label="开始生成"], button[aria-label*="Generate" i]');
-      if (!goBtn || goBtn.disabled) {
+      const goBtn = [...document.querySelectorAll('button[aria-label="开始生成"], button[aria-label*="Generate" i]')].find(vis);
+      if (!goBtn || goBtn.disabled || goBtn.getAttribute('aria-disabled') === 'true') {
         return { ok: false, reason: goBtn ? '开始生成 button is disabled' : '开始生成 button not found' };
       }
-      goBtn.click();
-      return { ok: true };
+      goBtn.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+      const rect = goBtn.getBoundingClientRect();
+      return { ok: true, cx: rect.x + rect.width / 2, cy: rect.y + rect.height / 2 };
     })()`
   );
+  if (!prep?.ok) return prep;
+
+  // Dec 2026 Flow UI ignores untrusted synthetic goBtn.click(); send a trusted CDP mouse click first.
+  const trustedClick = async () => {
+    await cdp.call("Input.dispatchMouseEvent", { type: "mouseMoved", x: prep.cx, y: prep.cy }, sessionId).catch(() => {});
+    await cdp.call("Input.dispatchMouseEvent", { type: "mousePressed", x: prep.cx, y: prep.cy, button: "left", clickCount: 1 }, sessionId);
+    await cdp.call("Input.dispatchMouseEvent", { type: "mouseReleased", x: prep.cx, y: prep.cy, button: "left", clickCount: 1 }, sessionId);
+  };
+  await trustedClick();
+  await sleep(1200);
+  const started = await cdp.evalJs(
+    sessionId,
+    `(() => {
+      const pm = (document.querySelector('.ProseMirror')?.innerText || '').trim();
+      const hasStop = !!document.querySelector('button[aria-label="停止"], button[aria-label*="Stop" i]');
+      const body = document.body?.innerText || '';
+      return hasStop || pm.length === 0 || /正在思考|正在生成|\\b\\d+%/.test(body);
+    })()`
+  ).catch(() => false);
+  if (!started) {
+    await trustedClick();
+    await sleep(600);
+  }
+  return { ok: true, trustedClick: true, verifiedStarted: Boolean(started) };
 }
 
 /**
@@ -442,11 +542,11 @@ export async function flowGenerateImage({
 
       refUpload = refImages?.length ? await attachFlowRefImages(cdp, sessionId, refImages) : null;
 
-      // Record existing image srcs before clicking Generate
+      // Record existing image canonical (=s0) srcs before clicking Generate
       beforeSrcs = new Set(
         (await cdp.evalJs(
           sessionId,
-          `[...document.querySelectorAll('img[alt="显示用户图片的图块"], img[src*="/asb/"]')].map((i) => i.src)`
+          `[...document.querySelectorAll('img[alt="显示用户图片的图块"], img[src*="/asb/"]')].map((i) => i.src.replace(/=[^=]+$/, '=s0'))`
         )) || []
       );
 
@@ -466,10 +566,19 @@ export async function flowGenerateImage({
       const cur =
         (await cdp.evalJs(
           sessionId,
-          `[...document.querySelectorAll('img[alt="显示用户图片的图块"], img[src*="/asb/"]')].filter((i) => i.complete && i.naturalWidth >= 512).map((i) => ({ src: i.src, w: i.naturalWidth, h: i.naturalHeight }))`
+          `[...document.querySelectorAll('img[alt="显示用户图片的图块"], img[src*="/asb/"]')].filter((i) => i.complete && i.naturalWidth >= 512).map((i) => ({ src: i.src, canon: i.src.replace(/=[^=]+$/, '=s0'), w: i.naturalWidth, h: i.naturalHeight }))`
         )) || [];
-      newImgs = cur.filter((x) => !beforeSrcs.has(x.src));
-      if (newImgs.length >= count) break;
+      const seenCanon = new Set();
+      newImgs = [];
+      for (const x of cur) {
+        if (beforeSrcs.has(x.canon) || seenCanon.has(x.canon)) continue;
+        seenCanon.add(x.canon);
+        newImgs.push(x);
+      }
+      if (newImgs.length >= count) {
+        newImgs = newImgs.slice(0, count);
+        break;
+      }
     }
 
     if (newImgs.length === 0) {
