@@ -23,9 +23,20 @@ Sync MCP calls hit ~180s client timeouts (bridge caps sync waits at `125s` via `
 | Multiline UTF-8/CJK standalone prompts | **`gwb gemini --prompt-file <path>` / `--prompt -`** | Avoids PowerShell/shell quoting bugs; never write throwaway wrapper scripts. |
 
 **Never:**
-- Loop `gemini_web_poll` with timers/sleep after launching long Tasks or DRs. Use `wait: false` → background `gwb gemini-wait ... --notify` (Antigravity: `WaitMsBeforeAsync=500`, `NotificationTimeoutSeconds=3600`, `IsDaemon=false`) → **end turn**.
+- Loop `gemini_web_poll` with timers/sleep after launching long Tasks or DRs. Use `wait: false` → background `gwb gemini-wait ... --notify` (Antigravity: `WaitMsBeforeAsync=500`, `NotificationTimeoutSeconds=3600`, `IsDaemon=false`) → **end turn immediately**.
+- In default **`cloud-first`** mode (`orchestrationMode: "cloud-first"`), fill wait time by grinding foreground searches, file edits, drafting, or local script runs in the main context.
+- Confuse **local agent subagents** (e.g. `invoke_subagent`, which still burn local API/Codex/Antigravity quota) with **Gemini Web Task native cloud subagents** (`mode="task"`, which run in the cloud on your Google Web quota).
 - Spawn N separate `gemini-wait` processes for a batch — merge into ONE `--sessions "k1,k2,..."` watcher (`--wait-mode all` wakes once when all finish; `--wait-mode any` wakes on first done and returns `remainingWaitCommand`).
 - Swallow cloud reports `>15 KB` whole into a heavy main context (`>120k`): outline/extract or delegate to a read-only subagent. Keep main context `<60k` before packing (`repo_pack`), suggest `/compact` above `120k`.
+
+### Execution Modes (`orchestrationMode`)
+
+Set once in `~/.google-web-bridge/config.json` (`gwb config set orchestrationMode cloud-first|hybrid`) or env `GWB_ORCHESTRATION_MODE` (defaults to `cloud-first`):
+
+| Mode | Local AI role | Heavy work (research, drafting, code audit/fix, blind review) |
+| :--- | :--- | :--- |
+| **`cloud-first` (default)** | Thin orchestrator only: pack → submit `Task`/`DR` → run `gwb gemini-wait` → **end turn** → download artifacts / run local verification gates / script-fetch URLs blocked inside cloud sandbox | Offload to Gemini Web `Task` (with native cloud subagents) and `Deep Research` |
+| **`hybrid`** *(opt-in)* | May run parallel local tools or local subagents while cloud runs are pending (consumes extra local quota) | Shared between cloud and local when user explicitly asks for speed/local GUI work |
 
 ## 2. Mode, Model & Concurrency Matrix
 

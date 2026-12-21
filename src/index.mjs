@@ -8,7 +8,7 @@ import { z } from "zod";
 import { flowExportAsset, flowGenerateImage, flowGenerateVideo, flowRemoveBackground, flowRunQuickTool, inspectFlow } from "./drivers/flow.mjs";
 import { flowMusicDownloadExisting, flowMusicGenerate, getFlowMusicCredits } from "./drivers/flowmusic.mjs";
 import { listDriveFolderWeb, pullFromDriveWeb, resolveEffectiveDriveFolderPath, uploadFilesToDriveWeb } from "./drivers/gdrive-web.mjs";
-import { confirmDeepResearchPlan, confirmGeminiTaskCard, downloadGeminiArtifacts, pollGeminiSession, resolveAutoApprove, runGeminiBatch, runGeminiWeb } from "./drivers/gemini-web.mjs";
+import { confirmDeepResearchPlan, confirmGeminiTaskCard, downloadGeminiArtifacts, pollGeminiSession, resolveAutoApprove, resolveOrchestrationMode, runGeminiBatch, runGeminiWeb } from "./drivers/gemini-web.mjs";
 import { askNotebook, exportNotebookStudioArtifacts, generateNotebookStudioArtifacts, inspectNotebook, inspectNotebookStudio, setNotebookInstructions, uploadNotebookSources } from "./drivers/notebook.mjs";
 import { applyChangesToRepo } from "./lib/apply.mjs";
 import { CdpClient, readChromeWsUrl, resolvePersistCdp, resolveWindowMode } from "./lib/cdp.mjs";
@@ -154,6 +154,7 @@ registerSafe(
         persistCdp: resolvePersistCdp(),
         autoApproveDefault: resolveAutoApprove(),
         windowMode: resolveWindowMode(),
+        orchestrationMode: resolveOrchestrationMode(),
         config: redactConfigForDisplay(loadConfigSync()),
         activeCooldowns,
         workerWindow,

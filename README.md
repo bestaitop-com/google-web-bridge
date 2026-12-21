@@ -194,13 +194,14 @@ gwb music-generate --prompt "Warm minimalist documentary cello and piano, 92 BPM
 | `GWB_NO_DAEMON` | `0` | 设为 `1` 跳过 `gwb daemon` |
 | `GWB_PERSIST_CDP` | MCP `1` / CLI `0` | 进程内复用 CDP 句柄 |
 | `GWB_WINDOW_MODE` | `worker` | `worker`（独立最小化窗）或 `main`（主窗口标签池） |
+| `GWB_ORCHESTRATION_MODE` | `cloud-first` | `cloud-first`（薄调度：挂完即停等回传，重活全交网页版）或 `hybrid`（允许等待期并行用本地工具/子代理） |
 | `GWB_AUTO_APPROVE_TASK` | `1` | 设为 `0` 关闭 Task 确认卡自动批准 |
 | `GWB_MCP_MAX_SYNC_WAIT_MS` | `125000` | MCP 同步等待上限（早于 180s 超时安全返回） |
 | `GWB_UPLOAD_TIMEOUT_MS` | `180000` | Gemini Web 附件上传超时（ms） |
 | `GWB_NEW_CHAT_PACING_MS` | `50000` | 新建会话防风控最小间隔（ms） |
 | `GWB_PYTHON_BIN` | `python`/`python3` | 本地媒体脚本 Python 路径 |
 
-*更多共享配置项可通过 `gwb config set <key> <val>` 写入 `~/.google-web-bridge/config.json`（支持 `maxPoolTabs`、`idleTabTtlMs`、`taskConcurrencyWarnAt`、`maxConcurrentTasks`、`autoOutThresholdChars` 等）。*
+*更多共享配置项可通过 `gwb config set <key> <val>` 写入 `~/.google-web-bridge/config.json`（支持 `orchestrationMode`、`maxPoolTabs`、`idleTabTtlMs`、`taskConcurrencyWarnAt`、`maxConcurrentTasks`、`autoOutThresholdChars` 等）。*
 
 ## 升级、卸载与风险边界
 

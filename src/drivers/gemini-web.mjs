@@ -1085,6 +1085,23 @@ function readProgressMetaJs() {
   })`;
 }
 
+export function resolveOrchestrationMode(config = null) {
+  const raw = process.env.GWB_ORCHESTRATION_MODE !== undefined
+    ? process.env.GWB_ORCHESTRATION_MODE
+    : (config ?? loadConfigSync())?.orchestrationMode;
+  return String(raw || "").trim().toLowerCase() === "hybrid" ? "hybrid" : "cloud-first";
+}
+
+export function buildPendingWaitInstruction({ waitCommand, outPlaceholder = "<result.md>", prefix = "", mode = null } = {}) {
+  const effectiveMode = mode === "hybrid" || mode === "cloud-first" ? mode : resolveOrchestrationMode();
+  const cmd = `${waitCommand} --out "${outPlaceholder}" --notify`;
+  const lead = prefix ? `${prefix.trim()} ` : "";
+  if (effectiveMode === "hybrid") {
+    return `${lead}Wait at 0 LLM tokens by running \`${cmd}\` in a background shell command (instead of looping schedule/timer polls). Hybrid mode: parallel local work is allowed when explicitly requested, noting that local tools/subagents still consume local quota.`;
+  }
+  return `${lead}Launch any remaining batch items (<=4 active Task/DR total), start \`${cmd}\` in a background shell command, then END YOUR TURN immediately (0 LLM tokens while waiting). Do NOT loop schedule/timer polls, do NOT run foreground search/read/write/script grinding while waiting, and do NOT confuse local agent subagents (e.g. invoke_subagent — still burns local quota) with Gemini Web Task native cloud subagents.`;
+}
+
 export function buildWaitCommandHint({ sessionKey = null, url = null, minResponses = 1 } = {}) {
   const minPart = Number.isInteger(minResponses) && minResponses > 1 ? ` --min-responses ${minResponses}` : "";
   if (sessionKey) {
@@ -3165,9 +3182,10 @@ export async function runGeminiWeb({
     const waitCommand = isPending
       ? buildWaitCommandHint({ sessionKey: temporary ? null : sessionKey, url: finalUrl, minResponses })
       : null;
+    const orchestrationMode = resolveOrchestrationMode();
     const pendingNote =
       isPending && waitCommand
-        ? `${runRes.note ? `${runRes.note} ` : ""}Wait at 0 LLM tokens by running \`${waitCommand} --out "<result.md>" --notify\` in a background shell command (instead of looping schedule/timer polls).`
+        ? buildPendingWaitInstruction({ waitCommand, outPlaceholder: "<result.md>", prefix: runRes.note || "", mode: orchestrationMode })
         : runRes.note || null;
     const fullText = runRes.responseText ?? "";
     const spill = !_skipAutoSpill
@@ -3190,6 +3208,7 @@ export async function runGeminiWeb({
       beforeCount: Number(beforeCount) || 0,
       minResponses,
       waitCommand,
+      ...(isPending ? { orchestrationMode } : {}),
       autoConfirmedDeepResearch,
       pacingWaitMs,
       resetWaitedMs,
@@ -3296,6 +3315,7 @@ export async function confirmDeepResearchPlan({ sessionKey, conversationUrl, wai
       });
     }
     if (!wait) {
+      const orchestrationMode = resolveOrchestrationMode();
       return {
         ok: true,
         status: wasAlreadyStarted ? "already_started" : "started",
@@ -3303,13 +3323,18 @@ export async function confirmDeepResearchPlan({ sessionKey, conversationUrl, wai
         beforeRespCount,
         minResponses,
         waitCommand,
-        note: wasAlreadyStarted
-          ? `Deep Research was already running. Wait at 0 LLM tokens by running \`${waitCommand} --out "<report.md>" --notify\` in a background shell command.`
-          : `Deep Research started. Wait at 0 LLM tokens by running \`${waitCommand} --out "<report.md>" --notify\` in a background shell command.`,
+        orchestrationMode,
+        note: buildPendingWaitInstruction({
+          waitCommand,
+          outPlaceholder: "<report.md>",
+          prefix: wasAlreadyStarted ? "Deep Research was already running." : "Deep Research started.",
+          mode: orchestrationMode,
+        }),
       };
     }
     const remainingDrWaitMs = computeRemainingWaitMs(timeoutMs, deadlineAtMs);
     if (wait && deadlineAtMs && remainingDrWaitMs <= 0) {
+      const orchestrationMode = resolveOrchestrationMode();
       return {
         ok: true,
         status: "started",
@@ -3317,7 +3342,13 @@ export async function confirmDeepResearchPlan({ sessionKey, conversationUrl, wai
         beforeRespCount,
         minResponses,
         waitCommand,
-        note: `Deep Research started (MCP sync wait budget exhausted before polling). Resume at 0 LLM tokens with \`${waitCommand} --out "<report.md>" --notify\`.`,
+        orchestrationMode,
+        note: buildPendingWaitInstruction({
+          waitCommand,
+          outPlaceholder: "<report.md>",
+          prefix: "Deep Research started (MCP sync wait budget exhausted before polling).",
+          mode: orchestrationMode,
+        }),
       };
     }
     const deadline = Date.now() + (remainingDrWaitMs > 0 ? remainingDrWaitMs : timeoutMs);
@@ -4594,8 +4625,13 @@ export async function waitForGeminiSession({
 
     if (signal?.aborted) return makeAbortedResult();
 
+    const resumeCmd = buildWaitCommandHint({ sessionKey, url: lastSnap?.url || conversationUrl, minResponses: minResp }) || "gwb gemini-wait";
     return finalize("timeout", {
-      note: `Still running after ${Math.round((nowFn() - startMs) / 1000)}s; session remains active on Gemini Web and can be resumed with ${buildWaitCommandHint({ sessionKey, url: lastSnap?.url || conversationUrl, minResponses: minResp }) || "gwb gemini-wait"}.`,
+      note: buildPendingWaitInstruction({
+        waitCommand: resumeCmd,
+        outPlaceholder: "<result.md>",
+        prefix: `Still running after ${Math.round((nowFn() - startMs) / 1000)}s; session remains active on Gemini Web.`,
+      }),
     });
   } finally {
     if (holdCdp) {

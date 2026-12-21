@@ -4711,3 +4711,37 @@ test("v1.2.5 overnight field fixes: Drive folderPath/budget/exact-match, CDP det
   assert.equal(barePrune.closed.length, 1);
   assert.equal(barePrune.kept.some((k) => k.targetId === "r1" && k.reason === "within_ttl"), true);
 });
+
+test("orchestrationMode config validation and wait instruction guardrails", async () => {
+  const { buildPendingWaitInstruction, resolveOrchestrationMode } = await import("../src/drivers/gemini-web.mjs");
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "gwb-orch-test-"));
+  const cfgPath = path.join(tmpDir, "config.json");
+  const prevEnv = process.env.GWB_ORCHESTRATION_MODE;
+  try {
+    delete process.env.GWB_ORCHESTRATION_MODE;
+    assert.equal(resolveOrchestrationMode({}), "cloud-first");
+    assert.equal(resolveOrchestrationMode({ orchestrationMode: "hybrid" }), "hybrid");
+    process.env.GWB_ORCHESTRATION_MODE = "hybrid";
+    assert.equal(resolveOrchestrationMode({ orchestrationMode: "cloud-first" }), "hybrid");
+    delete process.env.GWB_ORCHESTRATION_MODE;
+
+    const saved = await updateConfig({ orchestrationMode: "hybrid" }, { configFile: cfgPath });
+    assert.equal(saved.orchestrationMode, "hybrid");
+    const back = await updateConfig({ orchestrationMode: "cloud-first" }, { configFile: cfgPath });
+    assert.equal(back.orchestrationMode, "cloud-first");
+    await assert.rejects(() => updateConfig({ orchestrationMode: "invalid" }, { configFile: cfgPath }), /Invalid orchestrationMode/);
+
+    const cloudNote = buildPendingWaitInstruction({ waitCommand: 'gwb gemini-wait --session "demo"', mode: "cloud-first", prefix: "Deep Research started." });
+    assert.match(cloudNote, /END YOUR TURN immediately/);
+    assert.match(cloudNote, /local agent subagents/);
+    assert.match(cloudNote, /Gemini Web Task native cloud subagents/);
+
+    const hybridNote = buildPendingWaitInstruction({ waitCommand: 'gwb gemini-wait --session "demo"', mode: "hybrid" });
+    assert.match(hybridNote, /Hybrid mode/);
+    assert.match(hybridNote, /still consume local quota/);
+  } finally {
+    if (prevEnv === undefined) delete process.env.GWB_ORCHESTRATION_MODE;
+    else process.env.GWB_ORCHESTRATION_MODE = prevEnv;
+    await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});

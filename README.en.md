@@ -194,13 +194,14 @@ gwb music-generate --prompt "Warm minimalist documentary cello and piano, 92 BPM
 | `GWB_NO_DAEMON` | `0` | Set `1` to skip `gwb daemon` |
 | `GWB_PERSIST_CDP` | `1` MCP / `0` CLI | Reuse CDP handle in-process |
 | `GWB_WINDOW_MODE` | `worker` | `worker` (minimized window) or `main` (tab pool) |
+| `GWB_ORCHESTRATION_MODE` | `cloud-first` | `cloud-first` (thin orchestrator: launch, wait, end turn; heavy work in Gemini Web) or `hybrid` (allow parallel local work while waiting) |
 | `GWB_AUTO_APPROVE_TASK` | `1` | Set `0` to review Task cards manually |
 | `GWB_MCP_MAX_SYNC_WAIT_MS` | `125000` | MCP sync cap (returns cleanly before 180s timeout) |
 | `GWB_UPLOAD_TIMEOUT_MS` | `180000` | Gemini Web attachment upload timeout (ms) |
 | `GWB_NEW_CHAT_PACING_MS` | `50000` | Minimum interval between new chats (ms) |
 | `GWB_PYTHON_BIN` | `python`/`python3` | Python executable for optional media scripts |
 
-*Shared config keys in `~/.google-web-bridge/config.json` via `gwb config set <key> <val>`: `maxPoolTabs`, `idleTabTtlMs`, `taskConcurrencyWarnAt`, `maxConcurrentTasks`, `autoOutThresholdChars`, etc.*
+*Shared config keys in `~/.google-web-bridge/config.json` via `gwb config set <key> <val>`: `orchestrationMode`, `maxPoolTabs`, `idleTabTtlMs`, `taskConcurrencyWarnAt`, `maxConcurrentTasks`, `autoOutThresholdChars`, etc.*
 
 ## Upgrade, Uninstall & Honest Risk Boundary
 

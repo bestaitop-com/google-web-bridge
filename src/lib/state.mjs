@@ -22,6 +22,7 @@ export const ALLOWED_CONFIG_KEYS = new Set([
   "idleTabTtlMs",
   "taskConcurrencyWarnAt",
   "maxConcurrentTasks",
+  "orchestrationMode",
 ]);
 
 function normalizeAndValidateConfigValue(key, val) {
@@ -37,6 +38,13 @@ function normalizeAndValidateConfigValue(key, val) {
     const mode = String(val).trim().toLowerCase();
     if (mode !== "worker" && mode !== "main") {
       throw new Error(`Invalid windowMode "${val}". Allowed values: "worker", "main"`);
+    }
+    return mode;
+  }
+  if (key === "orchestrationMode") {
+    const mode = String(val).trim().toLowerCase();
+    if (mode !== "cloud-first" && mode !== "hybrid") {
+      throw new Error(`Invalid orchestrationMode "${val}". Allowed values: "cloud-first", "hybrid"`);
     }
     return mode;
   }
