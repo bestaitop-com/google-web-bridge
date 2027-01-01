@@ -32,7 +32,17 @@ id_ed25519*
 client_secret*.json
 credentials*.json
 token*.json
+rclone.conf
 .google-web-bridge/
+sessions.json
+sessions_archive.jsonl
+tab-leases.json
+pacing.json
+approvals.jsonl
+usage_history.jsonl
+daemon.json
+daemon.*.json
+worker-window*.json
 
 # OS & editor artifacts
 .DS_Store
@@ -41,9 +51,12 @@ desktop.ini
 .idea/
 .vscode/
 
-# Logs, temp files & build outputs
+# Logs, temp files, archives & build outputs
 *.log
 *.tmp
 *.bak
+*.bak*
+*.corrupt.*
+*.zip
 dist/
 coverage/

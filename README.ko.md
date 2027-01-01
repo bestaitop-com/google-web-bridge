@@ -15,9 +15,9 @@
 ## 주요 지원 기능
 
 1. **Gemini Web (`gemini.google.com/app` 및 Task 모드)**: 채팅(`fast` / `thinking` / `pro` / `auto` + 사고 강도 `low|medium|high`), 임시 채팅(`--temporary`), JSONL 최대 6탭 병렬 배치(`gemini_batch`), Task 모드(클라우드 Linux 샌드박스 + 네이티브 멀티 서브에이전트 자동 대기), `Deep Research`, `Canvas`, `.zip`/`.txt` 직접 업로드, 에이전트 간 `sessionKey` 인계.
-2. **Google Drive 왕복 동기화 & 안전한 리포지토리 적용**: `repo_pack`(시크릿 제외 `.zip` + 모듈별 `.txt`), `gdrive_upload`, `gdrive_list`, `gdrive_pull`, `repo_apply_changes`(기본 `dryRun: true` diff 미리보기, 경로 탈출/시크릿 보호, 자동 사전 백업).
+2. **Google Drive 왕복 동기화 & 안전한 리포지토리 적용**: `repo_pack`(시크릿 제외 `.zip` + 모듈별 `.txt`), `gdrive_upload`(`auto: rclone -> gdrive-cli -> web`), `gdrive_list`, `gdrive_pull`, `repo_apply_changes`(기본 `dryRun: true` diff 미리보기, 경로 탈출/시크릿 보호, 자동 사전 백업).
 3. **Gemini Notebook & NotebookLM Studio**: 소스 조회/업로드, 커스텀 지침 설정, 멀티턴 질의 및 9종 Studio 산출물(`audio_overview`, `video_overview`, `slide_deck`, `infographic`, `report`, `mind_map`, `flashcards`, `quiz`, `comic`) 생성·내보내기.
-4. **Google Flow (`flow.google.com`)**: 1K/2K 이미지 생성(`=s0` 원본 추출, 누끼 전처리 지원), 영상 생성(기본 자동 실행 + `maxCredits` 상한; `--dry-run` 견적만 확인 가능), `2K`/`4K`/`8K` 내보내기(기본 자동 허용), 네이티브 **Remove Background**, 11개 Quick Flow 도구.
+4. **Google Flow (`flow.google.com`)**: 1K/2K 이미지 생성(`=s0` 원본 추출, 누끼 전처리 지원), 영상 생성(기본 자동 실행 + `maxCredits` 상한; `--dry-run` 견적만 확인 가능), `2K`/`4K`/`8K` 내보내기(유료 업스케일 기본 차단: `allowPaidUpscale: false` / `--allow-paid`), 네이티브 **Remove Background**, 11개 Quick Flow 도구.
 5. **Google Flow Music (`flowmusic.app`)**: 신규 Producer UI 지원(인라인 스타일/가사 프롬프트 + 구 `Compose` 폴백; 기본 자동 실행 + `maxCredits` 상한; `--dry-run` 지원), `.wav` / `.mp3` / `.m4a` / `Stems` 다운로드, 실시간 크레딧 조회 및 원스텝 오디오 마스터링.
 6. **선택형 로컬 미디어 스크립트 (`scripts/`)**: OpenCV 투명 배경 누끼(`prep_standee_cutout.py`) 및 `-15 LUFS / -1.0 dBTP` BGM 마스터링(`master_flowmusic_bgm.py`).
 

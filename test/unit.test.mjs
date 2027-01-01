@@ -11,6 +11,7 @@ import { applyChangesToRepo, extractZipBuffer } from "../src/lib/apply.mjs";
 import { FLOW_QUICK_TOOLS, flowExportAsset, flowGenerateImage, flowGenerateVideo, flowRunQuickTool } from "../src/drivers/flow.mjs";
 import { buildProducerInstruction, flowMusicDownloadExisting, flowMusicGenerate, validateFlowMusicClipUrl } from "../src/drivers/flowmusic.mjs";
 import { matchDriveUploadedItems, resolveDriveUploadWaitBudget, resolveEffectiveDriveFolderPath, uploadFilesToDriveWeb } from "../src/drivers/gdrive-web.mjs";
+import { buildRcloneListArgs, buildRcloneUploadArgs, matchRcloneUploadedItems, resolveRcloneDriveRemote, uploadFilesViaRclone } from "../src/drivers/rclone-gdrive.mjs";
 import { resolveGdriveInvocation, syncPackedFilesToGdrive } from "../src/lib/pack.mjs";
 import {
   assertSafeCmdArgs,
@@ -51,6 +52,7 @@ import {
   isModelRefusalResponse,
   isPageErrorMessage,
   isRateLimitMessage,
+  isSandboxFileSyncErrorResponse,
   normalizeGeminiModel,
   parseJsonlTasks,
   parseRateLimitResetTime,
@@ -69,7 +71,7 @@ import {
   waitStatusExitCode,
 } from "../src/drivers/gemini-web.mjs";
 import { STUDIO_ARTIFACT_TYPES, generateNotebookStudioArtifacts } from "../src/drivers/notebook.mjs";
-import { CdpClient, GWB_MAIN_IDLE_URL, GWB_MAIN_TAB_MARKER_PREFIX, getDevToolsActivePortCandidates, MAIN_IDLE_KEEP_SLOTS, readChromeWsUrl, resolveDevToolsActivePortPath, resolveIdleTabTtlMs, resolveMaxPoolTabs, resolvePersistCdp, resolveWindowMode, sanitizeDownloadFilename } from "../src/lib/cdp.mjs";
+import { CdpClient, GWB_MAIN_CLOSE_PREFIX, GWB_MAIN_IDLE_URL, GWB_MAIN_TAB_MARKER_PREFIX, assertUploadFrame, getDevToolsActivePortCandidates, MAIN_IDLE_KEEP_SLOTS, parseContentDispositionFilename, readChromeWsUrl, resolveDevToolsActivePortPath, resolveIdleTabTtlMs, resolveMaxPoolTabs, resolveChromeProfile, resolveLocalStateProfileSpec, resolvePersistCdp, resolveSilentDownload, resolveSilentDownloadFilename, resolveWindowMode, sanitizeDownloadFilename, shouldBypassDaemonForWsUrl, validateUploadFiles } from "../src/lib/cdp.mjs";
 import {
   HEALTHY_WORKER_NORMAL_BOUNDS,
   isGhostBoundsSafe,
@@ -80,19 +82,20 @@ import {
   isWorkerRestoredBoundsAbnormal,
   validateWinHwndInput,
 } from "../src/lib/win-ghost.mjs";
-import { connectDaemonTransport, createDaemonServer, getDaemonStatus, readDaemonVersion, redactWsUrl, stopDaemon } from "../src/lib/daemon.mjs";
+import { buildWindowsWmiSpawnCommand, connectDaemonTransport, createDaemonServer, getDaemonStatus, readDaemonVersion, redactWsUrl, shouldDeferDaemonUpgrade, stopDaemon } from "../src/lib/daemon.mjs";
 import { capMcpWaitArgs, DEFAULT_MCP_MAX_SYNC_WAIT_MS, withMcpTimeoutHandoff } from "../src/lib/mcp-wait.mjs";
 import { isNodeVersionSupported, redactWsUrlsInText, runDoctor } from "../src/lib/doctor.mjs";
 import { withBridgeLock } from "../src/lib/lock.mjs";
 import { buildZipBuffer, packRepository } from "../src/lib/pack.mjs";
 import { asPathList, parseArgs, resolvePromptOption } from "../src/lib/cli-args.mjs";
-import { clearSurfaceCooldown, deleteSession, getSession, getSurfaceCooldown, listSessions, loadConfigSync, pruneBareGeminiSessions, setSurfaceCooldown, unsetConfigKey, updateConfig, upsertSession } from "../src/lib/state.mjs";
+import { ALLOWED_CONFIG_KEYS, clearSurfaceCooldown, deleteSession, getSession, getSurfaceCooldown, listSessions, loadConfigSync, pruneBareGeminiSessions, pruneColdSessions, setSurfaceCooldown, unsetConfigKey, updateConfig, upsertSession } from "../src/lib/state.mjs";
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
-// Isolate unit tests from the operator's personal ~/.google-web-bridge/config.json windowMode preference.
+// Isolate unit tests from the operator's personal ~/.google-web-bridge/config.json preferences.
 process.env.GWB_WINDOW_MODE = "worker";
+process.env.GWB_CHROME_PROFILE = "off";
 
 test("lock serializes concurrent callers cleanly", async () => {
   const order = [];
@@ -300,7 +303,7 @@ test("MCP server initializes and lists all 33 tools over stdio JSON-RPC", async 
   }
   assert.equal(byName.gemini_web_run.inputSchema.properties.maxResetWaitMs.default, 5400000);
   assert.equal(byName.flow_generate_video.inputSchema.properties.dryRun.default, false);
-  assert.equal(byName.flow_export_asset.inputSchema.properties.allowPaidUpscale.default, true);
+  assert.equal(byName.flow_export_asset.inputSchema.properties.allowPaidUpscale.default, false);
   assert.equal(byName.flowmusic_generate.inputSchema.properties.dryRun.default, false);
   for (const required of [
     "bridge_status",
@@ -717,14 +720,19 @@ test("openWorkerTab applies desktop viewport override on minimized-worker tabs b
       events.push(`attach:${tid}`);
       return { targetId: tid, sessionId: `sid-${tid}` };
     };
-    client.evalJs = async () => {
-      pages.push({ targetId: "tab-2", url: "about:blank", title: "" });
-    };
+    client.evalJs = async () => assert.fail("creating a worker tab must not use window.open");
     client.navigateTab = async (sid, url) => {
       events.push(`navigate:${sid}:${url}`);
     };
     client.call = async (method, params, sid) => {
-      if (method === "Browser.getWindowForTarget") return { windowId: 77 };
+      if (method === "Browser.getWindowForTarget") return { windowId: 77, bounds: { windowState: "minimized" } };
+      if (method === "Target.createTarget") {
+        assert.equal(params.background, true);
+        assert.match(params.url, /^about:blank#gwb-worker-/);
+        pages.push({ targetId: "user", url: "about:blank" }, { targetId: "tab-2", url: params.url });
+        return { targetId: "tab-2" };
+      }
+      if (method === "Browser.setWindowBounds" || method === "Target.activateTarget") assert.fail(method);
       if (method === "Emulation.setDeviceMetricsOverride") {
         events.push(`viewport:${sid}:${params.width}x${params.height}`);
         return {};
@@ -2163,7 +2171,7 @@ test("CLI --prompt-file / --prompt - (BOM-safe), --sessions, --wait-mode, --auto
   }
 });
 
-test("Deep Research plan-confirm ignores disabled/prior buttons, immersive panel extracts full report, and maxPoolTabs defaults to 24", () => {
+test("Deep Research plan-confirm ignores disabled/prior buttons, immersive panel extracts full report, and maxPoolTabs defaults to 8", () => {
   // 1) findDeepResearchPlanButtonJsFn only matches enabled visible button inside latest turn
   const checkPlanBtn = new Function(`return ${findDeepResearchPlanButtonJsFn()};`)();
   const mkBtn = (text, { visible = true, disabled = false, ariaDisabled = null } = {}) => ({
@@ -2208,12 +2216,12 @@ test("Deep Research plan-confirm ignores disabled/prior buttons, immersive panel
   assert.equal(longFollowup.hasOpenReportBtn, false);
   assert.equal(longFollowup.panelText, "");
 
-  // 3) resolveMaxPoolTabs defaults to 24, clamps 4..100, respects config/env/override; resolveIdleTabTtlMs defaults to 45m
-  assert.equal(resolveMaxPoolTabs(undefined, { env: {}, config: {} }), 24);
+  // 3) resolveMaxPoolTabs defaults to 8, clamps 4..100, respects config/env/override; resolveIdleTabTtlMs defaults to 10m
+  assert.equal(resolveMaxPoolTabs(undefined, { env: {}, config: {} }), 8);
   assert.equal(resolveMaxPoolTabs(undefined, { env: {}, config: { maxPoolTabs: 32 } }), 32);
   assert.equal(resolveMaxPoolTabs(undefined, { env: { GWB_MAX_POOL_TABS: "150" }, config: {} }), 100);
   assert.equal(resolveMaxPoolTabs(10, { env: { GWB_MAX_POOL_TABS: "20" }, config: {} }), 10);
-  assert.equal(resolveIdleTabTtlMs(undefined, { env: {}, config: {} }), 45 * 60 * 1000);
+  assert.equal(resolveIdleTabTtlMs(undefined, { env: {}, config: {} }), 10 * 60 * 1000);
   assert.equal(resolveIdleTabTtlMs(undefined, { env: { GWB_IDLE_TAB_TTL_MS: "0" }, config: {} }), 0);
 });
 
@@ -2232,6 +2240,10 @@ test("pruneIdleWorkerTabs closes only idle non-busy pooled tabs, preserves activ
   const fakeCdp = Object.create(CdpClient.prototype);
   fakeCdp.readWorkerState = async () => structuredClone(savedState);
   fakeCdp.writeWorkerState = async (s) => { savedState = structuredClone(s); };
+  fakeCdp.call = async (method, { targetId }) => {
+    assert.equal(method, "Browser.getWindowForTarget");
+    return { windowId: targetId === "T_PERSONAL" ? 101 : 100 };
+  };
   fakeCdp.listPages = async () => [
     { targetId: "T1", url: "https://gemini.google.com/app/1", title: "Old Done" },
     { targetId: "T2", url: "https://gemini.google.com/app/2", title: "Old Busy" },
@@ -2497,40 +2509,179 @@ test("isGhostBoundsSafe rejects maximized/fullscreen/top-overlapping ghost windo
   assert.equal(isGhostBoundsSafe({ left: 0, top: 0, width: 1280, height: 860, windowState: "minimized" }), true);
 });
 
-test("_ensureGhostWindowSafe downgrades maximized drifted ghost-worker to minimized-worker when bounds cannot be moved off-edge", async () => {
-  const mockWs = new EventTarget();
-  mockWs.readyState = 1;
-  mockWs.send = () => {};
-  mockWs.close = () => {};
-  const client = new CdpClient(mockWs, {});
-  const cdpCalls = [];
-  let writtenState = null;
-  client.writeWorkerState = async (st) => {
-    writtenState = structuredClone(st);
+test("openWorkerTab leaves a drifted ghost window in place and stops before attaching", async () => {
+  const client = new CdpClient(new EventTarget(), {});
+  client.readWorkerState = async () => ({
+    mode: "ghost-worker", windowId: 999, anchorTargetId: "anchor", tabs: {},
+  });
+  client.listPages = async () => [{ targetId: "anchor", url: "about:blank#gwb-anchor" }];
+  client.call = async (method) => {
+    assert.equal(method, "Browser.getWindowForTarget");
+    return { windowId: 999, bounds: { left: -7, top: -7, width: 2209, height: 1201, windowState: "maximized" } };
   };
+  await assert.rejects(client.openWorkerTab("https://gemini.google.com/app"), { code: "WORKER_WINDOW_UNSAFE" });
+});
+
+test("CDP separates main and worker pools across browser instances and reads legacy string entries", async () => {
+  assert.equal(resolveWindowMode({ env: {}, config: {} }), "main");
+  assert.equal(resolveWindowMode({ env: { GWB_WINDOW_MODE: "worker" }, config: {} }), "worker");
+  const { workerStatePath, workerLockName } = await import("../src/lib/daemon.mjs");
+  const main = new CdpClient(new EventTarget(), { wsUrl: "mock://chrome/main" });
+  const other = new CdpClient(new EventTarget(), { wsUrl: "mock://chrome/other" });
+  const scoped = workerStatePath(main.browserKey, "main");
+  const legacy = path.join(path.dirname(scoped), "worker-window.json");
+  assert.notEqual(scoped, workerStatePath(main.browserKey, "worker"));
+  assert.notEqual(scoped, workerStatePath(other.browserKey, "main"));
+  assert.notEqual(workerLockName(main.browserKey, "main"), workerLockName(other.browserKey, "main"));
+  const files = new Map([[legacy, { mode: "main-tabs", tabs: { "gemini:old": "old-main" } }]]);
+  const readFile = fsp.readFile;
+  try {
+    fsp.readFile = async (file, ...args) => {
+      if (files.has(file)) return JSON.stringify(files.get(file));
+      if (String(file).includes("worker-window.")) throw Object.assign(new Error("missing"), { code: "ENOENT" });
+      return readFile(file, ...args);
+    };
+    assert.equal(await main.readWorkerState("worker"), null);
+    assert.equal((await main.readWorkerState("main")).tabs["gemini:old"], "old-main");
+    files.set(scoped, { mode: "main-tabs", browserKey: other.browserKey, tabs: {} });
+    await assert.rejects(main.readWorkerState("main"), { code: "WORKER_STATE_MISMATCH" });
+    files.set(scoped, null);
+    assert.equal(await main.readWorkerState("main"), null);
+  } finally {
+    fsp.readFile = readFile;
+  }
+});
+
+test("CDP worker allocation never uses a legacy main tab as a worker source or selects a concurrent user tab", async () => {
+  const client = new CdpClient(new EventTarget(), {});
+  const legacy = { mode: "main-tabs", defaultTargetId: "main-id", targetId: "main-id", tabs: { shared: "main-id" } };
+  let saved = legacy;
+  const pages = [{ targetId: "main-id", url: "https://gemini.google.com/app/shared" }];
+  const attached = [];
+  const navigated = [];
+  client.readWorkerState = async () => structuredClone(saved);
+  client.writeWorkerState = async (state, mode) => {
+    assert.equal(mode, "worker");
+    saved = structuredClone(state);
+  };
+  client.listPages = async () => [...pages];
+  client.attachTab = async (targetId) => {
+    attached.push(targetId);
+    return { targetId, sessionId: `sid-${targetId}` };
+  };
+  client.navigateTab = async (sid) => navigated.push(sid);
+  client.evalJs = async (_sid, expr) => assert.doesNotMatch(expr, /window\.open/);
   client.call = async (method, params) => {
-    cdpCalls.push({ method, params });
-    if (method === "Browser.getWindowForTarget") {
-      return {
-        windowId: 999,
-        bounds: { left: -7, top: -7, width: 2209, height: 1201, windowState: "maximized" },
-      };
+    if (method === "Target.createTarget") {
+      assert.equal(params.background, true);
+      const targetId = params.newWindow ? "anchor" : "task";
+      if (!params.newWindow) pages.push({ targetId: "unrelated", url: "about:blank" });
+      pages.push({ targetId, url: params.url });
+      return { targetId };
     }
+    if (method === "Browser.getWindowForTarget") {
+      return { windowId: 42, bounds: { windowState: "minimized" } };
+    }
+    assert.equal(method, "Emulation.setDeviceMetricsOverride");
     return {};
   };
+  const opened = await client.openWorkerTab("https://gemini.google.com/app/shared", { tabKey: "shared" });
+  assert.equal(opened.windowId, 42);
+  assert.equal(saved.tabs.shared.targetId, "task");
+  assert.deepEqual(attached, ["anchor", "task"]);
+  assert.deepEqual(navigated, ["sid-task"]);
+  assert.equal(legacy.tabs.shared, "main-id");
+});
 
-  const saved = {
-    mode: "ghost-worker",
-    windowId: 999,
-    anchorTargetId: "anchor-1",
-    hwnd: null, // forces fail-safe downgrade without invoking Win32 powershell in unit test
-    tabs: {},
+test("CDP rejects worker creation in another window and leaves an unverified marker alone", async () => {
+  for (const wrongWindow of [true, false]) {
+    const client = new CdpClient(new EventTarget(), {});
+    const pages = [{ targetId: "user", url: "about:blank" }];
+    const closed = [];
+    client.listPages = async () => pages;
+    client.call = async (method, params) => {
+      if (method === "Browser.getWindowForTarget") return { windowId: params.targetId === "anchor" ? 5 : 10 };
+      if (method === "Target.closeTarget") {
+        closed.push(params.targetId);
+        return { success: true };
+      }
+      assert.equal(method, "Target.createTarget");
+      assert.equal(params.background, true);
+      pages.push({ targetId: "returned-id", url: wrongWindow ? params.url : "https://example.org/" });
+      return { targetId: "returned-id" };
+    };
+    await assert.rejects(client._spawnTabInsideWindow("anchor", 5, "https://gemini.google.com/app"), {
+      code: wrongWindow ? "WORKER_WINDOW_MISMATCH" : "TAB_MARKER_MISMATCH",
+    });
+    assert.deepEqual(closed, wrongWindow ? ["returned-id"] : []);
+  }
+});
+
+test("CDP keeps unregistered tabs in mixed windows and retains uncertain or failed closes for retry", async () => {
+  const client = new CdpClient(new EventTarget(), {});
+  const pages = [
+    { targetId: "personal", url: "https://gemini.google.com/app/personal" },
+    { targetId: "anchor", url: "about:blank#gwb-anchor" },
+    { targetId: "task", url: "https://gemini.google.com/app/task" },
+  ];
+  let saved = { mode: "minimized-worker", windowId: 7, anchorTargetId: "anchor", tabs: { task: "task" } };
+  let canClose = false;
+  let activity = "unknown";
+  const attempts = [];
+  client.readWorkerState = async () => structuredClone(saved);
+  client.writeWorkerState = async (state) => { saved = state; };
+  client.listPages = async () => [...pages];
+  client._probeTabBusyState = async () => activity;
+  client.call = async (method, { targetId }) => {
+    if (method === "Browser.getWindowForTarget") return { windowId: 7 };
+    assert.equal(method, "Target.closeTarget");
+    attempts.push(targetId);
+    return { success: canClose };
   };
-  const next = await client._ensureGhostWindowSafe(saved, "anchor-1");
-  assert.equal(next.mode, "minimized-worker");
-  assert.equal(writtenState?.mode, "minimized-worker");
-  const states = cdpCalls.filter((c) => c.method === "Browser.setWindowBounds").map((c) => c.params?.bounds?.windowState);
-  assert.deepEqual(states, ["normal", "minimized"]);
+  assert.equal(await client.closeWorkerTab("personal"), false);
+  assert.equal((await client.closeWorkerWindow()).kept[0].reason, "busy_probe_unknown");
+  assert.equal(attempts.length, 0);
+  activity = "idle";
+  assert.equal((await client.closeWorkerWindow()).kept[0].reason, "close_failed");
+  assert.equal(saved.tabs.task, "task");
+  const prune = await client.pruneIdleWorkerTabs({ allIdle: true });
+  assert.equal(prune.closedCount, 0);
+  assert.equal(prune.kept[0].reason, "close_failed");
+  assert.equal(saved.tabs.task.targetId, "task");
+  canClose = true;
+  assert.equal((await client.closeWorkerWindow()).closedTabs, 2);
+  assert.equal(saved, null);
+  assert.deepEqual(attempts, ["task", "task", "task", "anchor"]);
+});
+
+test("CDP pool refuses overflow when all main or worker tabs are busy or unverified", async (t) => {
+  const originalMode = process.env.GWB_WINDOW_MODE;
+  t.after(() => { process.env.GWB_WINDOW_MODE = originalMode; });
+  for (const mode of ["main", "worker"]) {
+    process.env.GWB_WINDOW_MODE = mode;
+    const client = new CdpClient(new EventTarget(), {});
+    const saved = mode === "worker"
+      ? { mode: "minimized-worker", windowId: 7, anchorTargetId: "anchor", tabs: {} }
+      : { mode: "main-tabs", tabs: {} };
+    const pages = mode === "worker" ? [{ targetId: "anchor", url: "about:blank#gwb-anchor" }] : [];
+    for (let n = 0; n < 4; n++) {
+      const targetId = `task-${n}`;
+      saved.tabs[targetId] = { targetId, lastUsedAt: Date.now() };
+      pages.push({ targetId, url: `https://gemini.google.com/app/${n}` });
+    }
+    client.readWorkerState = async () => structuredClone(saved);
+    client.listPages = async () => pages;
+    client.call = async (method) => {
+      assert.equal(method, "Browser.getWindowForTarget");
+      return { windowId: 7, bounds: { windowState: "minimized" } };
+    };
+    client._probeTabBusyState = async (id) => id === "task-1" ? "unknown" : "busy";
+    await assert.rejects(client.openWorkerTab("https://gemini.google.com/app", { tabKey: "next", maxPoolTabs: 4 }), {
+      code: "TAB_POOL_FULL",
+    });
+    client.listPages = async () => { throw new Error("target query failed"); };
+    await assert.rejects(client.countActiveHeavyGeminiJobs(), /target query failed/);
+  }
 });
 
 test("isGhostBoundsSafe parkedBounds catches secondary-monitor/mid-screen drift and validateWinHwndInput blocks injection", () => {
@@ -2597,9 +2748,7 @@ test("worker window ownership guard never closes or hijacks personal tabs when C
   client.attachTab = async (tid) => ({ targetId: tid, sessionId: `sid-${tid}` });
   client.navigateTab = async () => {};
   client.evalJs = async (_sid, expr) => {
-    if (String(expr).includes("window.open")) {
-      pages.push({ targetId: "fresh-worker-tab-1", url: "about:blank", title: "" });
-    }
+    assert.doesNotMatch(expr, /window\.open/);
   };
   client.call = async (method, params) => {
     if (method === "Browser.getWindowForTarget") {
@@ -2612,8 +2761,9 @@ test("worker window ownership guard never closes or hijacks personal tabs when C
       minimizedWindows.push(params.windowId);
     }
     if (method === "Target.createTarget") {
-      pages.push({ targetId: "fresh-anchor-1", url: params.url, title: "" });
-      return { targetId: "fresh-anchor-1" };
+      const targetId = params.newWindow ? "fresh-anchor-1" : "fresh-worker-tab-1";
+      pages.push({ targetId, url: params.url, title: "" });
+      return { targetId };
     }
     return {};
   };
@@ -2818,7 +2968,7 @@ test("capturePageDownload isolated per-tab staging overwrites existing filenames
         assert.ok(activeStageDir && activeStageDir.startsWith(tmpDir) && activeStageDir !== tmpDir);
         await fsp.writeFile(path.join(activeStageDir, "verified_fixes.zip"), "NEW_ROUND_2", "utf8");
       },
-      { timeoutMs: 5000 }
+      { timeoutMs: 5000, silent: false }
     );
     assert.equal(dl1.filename, "verified_fixes.zip");
     assert.equal(await fsp.readFile(path.join(tmpDir, "verified_fixes.zip"), "utf8"), "NEW_ROUND_2");
@@ -2833,11 +2983,115 @@ test("capturePageDownload isolated per-tab staging overwrites existing filenames
       async () => {
         await fsp.writeFile(path.join(activeStageDir, "verified_fixes.zip"), "SECOND_CARD", "utf8");
       },
-      { timeoutMs: 5000, avoidNames }
+      { timeoutMs: 5000, avoidNames, silent: false }
     );
     assert.equal(dl2.filename, "verified_fixes-2.zip");
     assert.equal(await fsp.readFile(path.join(tmpDir, "verified_fixes-2.zip"), "utf8"), "SECOND_CARD");
     assert.equal(await fsp.readFile(path.join(tmpDir, "verified_fixes.zip"), "utf8"), "NEW_ROUND_2");
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("capturePageDownload silent mode uses deny+downloadWillBegin+loadNetworkResource without allow/staging popup, and parses RFC5987 filenames", async () => {
+  assert.equal(resolveSilentDownload(undefined, { env: {}, config: {} }), true);
+  assert.equal(resolveSilentDownload(undefined, { env: { GWB_SILENT_DOWNLOAD: "0" }, config: {} }), false);
+  assert.equal(resolveSilentDownload(false, { env: { GWB_SILENT_DOWNLOAD: "1" }, config: {} }), false);
+  assert.equal(parseContentDispositionFilename("attachment; filename*=UTF-8''sample_%E6%B5%8B%E8%AF%95.zip"), "sample_测试.zip");
+  assert.equal(parseContentDispositionFilename('attachment; filename="report final.zip"'), "report final.zip");
+  assert.equal(
+    resolveSilentDownloadFilename({
+      contentDisposition: "attachment; filename=fallback.zip",
+      url: "https://contribution.usercontent.google.com/download?c=abc",
+      mime: "application/zip",
+    }),
+    "fallback.zip"
+  );
+  assert.equal(
+    resolveSilentDownloadFilename({
+      url: "https://contribution.usercontent.google.com/download?c=abc",
+      mime: "application/zip",
+      fallback: "artifact",
+    }),
+    "artifact.zip"
+  );
+
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "gwb-silent-dl-"));
+  try {
+    const mockWs = new EventTarget();
+    mockWs.readyState = 1;
+    mockWs.send = () => {};
+    mockWs.close = () => {};
+    const client = new CdpClient(mockWs, {});
+    const behaviors = [];
+    const chunks = [Buffer.from("PK_PART1_"), Buffer.from("PART2")];
+    let readIdx = 0;
+    let ioClosed = false;
+    let interceptorRemoved = false;
+
+    client.evalJs = async (_sid, expr) => {
+      if (expr.includes("delete window.__gwbSilentDl")) {
+        interceptorRemoved = true;
+        return true;
+      }
+      if (expr.includes("s.items.slice()")) return [];
+      return true;
+    };
+    client.call = async (method, params, sid) => {
+      if (method === "Page.setDownloadBehavior") {
+        behaviors.push({ params, sid });
+        return {};
+      }
+      if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "MAIN_FRAME" } } };
+      if (method === "Network.loadNetworkResource") {
+        assert.equal(params.frameId, "MAIN_FRAME");
+        assert.equal(params.options.includeCredentials, true);
+        return {
+          resource: {
+            success: true,
+            httpStatusCode: 200,
+            stream: "STREAM_1",
+            headers: {
+              "Content-Type": "application/zip",
+              "Content-Disposition": 'attachment; filename="demo_stage2_out.zip"',
+            },
+          },
+        };
+      }
+      if (method === "IO.read") {
+        const buf = chunks[readIdx++];
+        return { data: buf.toString("base64"), base64Encoded: true, eof: readIdx >= chunks.length };
+      }
+      if (method === "IO.close") {
+        ioClosed = true;
+        return {};
+      }
+      return {};
+    };
+
+    const res = await client.capturePageDownload(
+      "sid-gemini",
+      tmpDir,
+      async () => {
+        const set = client.eventListeners.get("Page.downloadWillBegin");
+        assert.ok(set && set.size > 0);
+        for (const cb of set) {
+          cb({ frameId: "SUB_FRAME", guid: "g-1", url: "https://contribution.usercontent.google.com/download?c=tok", suggestedFilename: "" }, "sid-gemini");
+        }
+      },
+      { timeoutMs: 5000 }
+    );
+
+    assert.equal(res.silent, true);
+    assert.equal(res.filename, "demo_stage2_out.zip");
+    assert.equal(await fsp.readFile(res.path, "utf8"), "PK_PART1_PART2");
+    assert.equal(behaviors[0].params.behavior, "deny");
+    assert.equal(behaviors[0].params.eventsEnabled, true);
+    assert.equal(behaviors[behaviors.length - 1].params.behavior, "default");
+    assert.equal(behaviors.some((b) => b.params.behavior === "allow"), false, "silent path must never call allow");
+    assert.equal(ioClosed, true);
+    assert.equal(interceptorRemoved, true);
+    assert.equal(fs.readdirSync(tmpDir).some((n) => n.startsWith(".gwb-dl-")), false, "staging dir must be cleaned up");
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
@@ -2981,13 +3235,16 @@ test("win-ghost user-window cascade detector and stray-URL classifier handle 4K 
   assert.equal(isKnownWorkerTarget(saved, { targetId: "t-unknown", url: "chrome://newtab/" }), false);
 });
 
-test("daemon windowGuard rescues cascaded off-screen user windows, rescues stray newtab in ghost-worker, and reaps idle orphan ghost-worker", async () => {
+test("daemon windowGuard observes user windows and reaps only confirmed idle, registered worker pages", async () => {
+  const { browserInstanceKey, workerStatePath, workerLockName } = await import("../src/lib/daemon.mjs");
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "gwb-guard-"));
   const stateFile = path.join(tmpDir, "daemon.json");
   const workerStateFile = path.join(tmpDir, "worker-window.json");
-
+  const wsUrl = "ws://127.0.0.1:9222/devtools/browser/mock";
+  const browserKey = browserInstanceKey(wsUrl);
   const workerWinId = 900;
   const savedWorker = {
+    browserKey,
     mode: "ghost-worker",
     windowId: workerWinId,
     anchorTargetId: "w-anchor",
@@ -2996,7 +3253,7 @@ test("daemon windowGuard rescues cascaded off-screen user windows, rescues stray
     tabs: { "gemini:s1": { targetId: "w-gemini", url: "https://gemini.google.com/app/1", lastUsedAt: Date.now() - 300_000 } },
     parkedBounds: { left: 2193, top: 1233 },
   };
-  await fsp.writeFile(workerStateFile, JSON.stringify(savedWorker, null, 2), "utf8");
+  await fsp.writeFile(workerStateFile, JSON.stringify(savedWorker), "utf8");
 
   const targets = new Map([
     ["w-anchor", { targetId: "w-anchor", type: "page", url: "about:blank#gwb-anchor", windowId: workerWinId }],
@@ -3006,137 +3263,174 @@ test("daemon windowGuard rescues cascaded off-screen user windows, rescues stray
   const windowBounds = new Map([
     [workerWinId, { left: 2193, top: 1233, width: 1281, height: 861, windowState: "normal" }],
     [100, { left: -7, top: -7, width: 2209, height: 1201, windowState: "maximized" }],
+    [101, { left: 2165, top: 1157, width: 1281, height: 861, windowState: "normal" }],
   ]);
-  const setBoundsCalls = [];
-  const activatedTargets = [];
+  const mutations = [];
   const closedTargets = [];
-  let workerTabBusy = false;
-  let nextWinId = 200;
-  let nextTargetSeq = 1;
-  let mockWs = null;
-
-  const emitEvent = (method, params) => {
-    mockWs.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ method, params }) }));
+  const probedTargets = [];
+  let fault = null;
+  let duringProbe = null;
+  const mockWs = new EventTarget();
+  mockWs.readyState = 1;
+  mockWs.close = () => { mockWs.readyState = 3; };
+  const emit = (msg) => mockWs.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(msg) }));
+  mockWs.send = (raw) => {
+    const { id, method, params } = JSON.parse(raw);
+    const reply = (result) => queueMicrotask(() => emit({ id, result }));
+    const fail = () => queueMicrotask(() => emit({ id, error: { message: "mock query failed" } }));
+    if (method === "Target.getTargets") {
+      if (fault === "targets") return fail();
+      return reply({ targetInfos: [...targets.values()].map(({ windowId, ...info }) => info) });
+    }
+    if (method === "Browser.getWindowForTarget") {
+      const target = targets.get(params.targetId);
+      if (!target || fault === "window") return reply({});
+      return reply({ windowId: target.windowId, bounds: windowBounds.get(target.windowId) });
+    }
+    if (method === "Target.attachToTarget") {
+      probedTargets.push(params.targetId);
+      return reply(fault === "attach" ? {} : { sessionId: `sid-${params.targetId}` });
+    }
+    if (method === "Runtime.evaluate") {
+      if (fault === "evaluate") return fail();
+      if (fault === "malformed") return reply({ result: {} });
+      if (fault === "exception") return reply({ exceptionDetails: {}, result: { value: false } });
+      if (duringProbe) {
+        const hook = duringProbe;
+        duringProbe = null;
+        return hook(() => reply({ result: { value: false } }));
+      }
+      return reply({ result: { value: fault === "busy" } });
+    }
+    if (method === "Target.closeTarget") {
+      closedTargets.push(params.targetId);
+      if (fault === "close") return reply({ success: false });
+      if (fault === "anchor" && params.targetId === "w-anchor") return fail();
+      targets.delete(params.targetId);
+      return reply({ success: true });
+    }
+    if (["Browser.setWindowBounds", "Target.activateTarget", "Target.createTarget"].includes(method)) {
+      mutations.push(method);
+    }
+    return reply({});
   };
 
   const daemon = await createDaemonServer({
     stateFile,
     workerStateFile,
     enableWindowGuard: true,
-    orphanGraceMs: 60,
-    orphanRecentUseCooldownMs: 0,
+    orphanGraceMs: 50,
     heartbeatMs: 0,
-    upstreamFactory: async () => {
-      mockWs = new EventTarget();
-      mockWs.readyState = 1;
-      mockWs.close = () => { mockWs.readyState = 3; };
-      mockWs.send = (raw) => {
-        const msg = JSON.parse(raw);
-        const reply = (result) => {
-          queueMicrotask(() => {
-            mockWs.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ id: msg.id, result }) }));
-          });
-        };
-        if (msg.method === "Target.setDiscoverTargets") return reply({});
-        if (msg.method === "Target.getTargets") {
-          return reply({ targetInfos: [...targets.values()].map(({ windowId: _w, ...rest }) => rest) });
-        }
-        if (msg.method === "Browser.getWindowForTarget") {
-          const t = targets.get(msg.params?.targetId);
-          if (!t) return reply({});
-          return reply({ windowId: t.windowId, bounds: windowBounds.get(t.windowId) });
-        }
-        if (msg.method === "Browser.getWindowBounds") {
-          return reply({ bounds: windowBounds.get(msg.params?.windowId) });
-        }
-        if (msg.method === "Browser.setWindowBounds") {
-          setBoundsCalls.push(msg.params);
-          const cur = windowBounds.get(msg.params.windowId) || {};
-          windowBounds.set(msg.params.windowId, { ...cur, ...msg.params.bounds });
-          return reply({});
-        }
-        if (msg.method === "Target.activateTarget") {
-          activatedTargets.push(msg.params.targetId);
-          return reply({});
-        }
-        if (msg.method === "Target.createTarget") {
-          const tid = `created-${nextTargetSeq++}`;
-          const wid = msg.params?.newWindow ? nextWinId++ : workerWinId;
-          targets.set(tid, { targetId: tid, type: "page", url: msg.params.url, windowId: wid });
-          windowBounds.set(wid, {
-            left: msg.params.left ?? 80,
-            top: msg.params.top ?? 60,
-            width: msg.params.width ?? 1360,
-            height: msg.params.height ?? 880,
-            windowState: "normal",
-          });
-          return reply({ targetId: tid });
-        }
-        if (msg.method === "Target.closeTarget") {
-          closedTargets.push(msg.params.targetId);
-          targets.delete(msg.params.targetId);
-          return reply({ success: true });
-        }
-        if (msg.method === "Target.attachToTarget") {
-          return reply({ sessionId: `sid-${msg.params.targetId}` });
-        }
-        if (msg.method === "Target.detachFromTarget") return reply({});
-        if (msg.method === "Runtime.evaluate") {
-          return reply({ result: { value: workerTabBusy } });
-        }
-        return reply({});
-      };
-      return { ws: mockWs, wsUrl: "ws://127.0.0.1:9222/devtools/browser/mock" };
-    },
+    upstreamFactory: async () => ({ ws: mockWs, wsUrl }),
   });
+  const guard = () => daemon.getStatus().windowGuard;
+  const waitFor = async (check) => {
+    const deadline = Date.now() + 3000;
+    while (!check()) {
+      assert.ok(Date.now() < deadline, "timed out waiting for the window guard");
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  };
+  const recheck = async () => {
+    const scans = guard().scans;
+    emit({ method: "Target.targetDestroyed", params: { targetId: "closed-tab" } });
+    await waitFor(() => guard().scans > scans);
+  };
 
   try {
+    assert.equal(resolveWindowMode({ env: {}, config: {} }), "main");
+    assert.equal(resolveWindowMode({ env: { GWB_WINDOW_MODE: "worker" }, config: { windowMode: "main" } }), "worker");
+    assert.notEqual(workerStatePath(browserKey, "main"), workerStatePath(browserKey, "worker"));
+    assert.notEqual(workerLockName(browserKey, "main"), workerLockName(browserKey, "worker"));
+    assert.notEqual(workerStatePath(browserKey, "worker"), workerStatePath(browserInstanceKey(wsUrl + "-2"), "worker"));
     await daemon.ensureUpstream();
-    await new Promise((r) => setTimeout(r, 40));
+    await waitFor(() => guard().scans > 0);
+    assert.equal(daemon.getStatus().browserKey, browserKey);
+    assert.equal(guard().observedUserWindows, 1);
 
-    // 1) Cascaded off-screen new user window (2165, 1157) gets rescued onto primary monitor and maximized
-    targets.set("u-cascaded", { targetId: "u-cascaded", type: "page", url: "chrome://newtab/", windowId: 101 });
-    windowBounds.set(101, { left: 2165, top: 1157, width: 1281, height: 861, windowState: "normal" });
-    emitEvent("Target.targetCreated", { targetInfo: { targetId: "u-cascaded", type: "page", url: "chrome://newtab/" } });
-    await new Promise((r) => setTimeout(r, 60));
+    const cascaded = { targetId: "u-cascaded", type: "page", url: "chrome://newtab/", windowId: 101 };
+    targets.set(cascaded.targetId, cascaded);
+    emit({ method: "Target.targetCreated", params: { targetInfo: cascaded } });
+    const stray = { targetId: "stray", type: "page", url: "chrome://newtab/", windowId: workerWinId };
+    targets.set(stray.targetId, stray);
+    emit({ method: "Target.targetInfoChanged", params: { targetInfo: stray } });
+    await waitFor(() => guard().abnormalUserWindows === 1 && guard().untrackedWorkerTabs === 1);
+    assert.equal(guard().rescuedUserWindows, 0);
+    assert.equal(guard().rescuedUserTabs, 0);
+    assert.deepEqual(mutations, []);
+    assert.deepEqual(closedTargets, []);
 
-    assert.equal(daemon.getStatus().windowGuard.rescuedUserWindows, 1);
-    assert.equal(windowBounds.get(101).left, 80);
-    assert.equal(windowBounds.get(101).top, 60);
-    assert.equal(windowBounds.get(101).windowState, "maximized");
-    assert.ok(activatedTargets.includes("u-cascaded"));
+    targets.delete("u-main");
+    targets.delete("u-cascaded");
+    await recheck();
+    stray.url = "about:blank#gwb-anchor";
+    await recheck();
+    targets.delete("stray");
+    targets.get("w-gemini").url = "https://example.org/personal";
+    await recheck();
+    targets.get("w-gemini").url = "https://drive.google.com/drive/my-drive";
+    await recheck();
+    targets.get("w-gemini").url = savedWorker.tabs["gemini:s1"].url;
+    targets.get("w-gemini").attached = true;
+    await recheck();
+    targets.get("w-gemini").attached = false;
+    assert.deepEqual(probedTargets, []);
 
-    // 2) Stray chrome://newtab/ trapped inside ghost-worker is moved into a fresh visible window and closed in worker
-    targets.set("stray-newtab", { targetId: "stray-newtab", type: "page", url: "chrome://newtab/", windowId: workerWinId });
-    emitEvent("Target.targetCreated", { targetInfo: { targetId: "stray-newtab", type: "page", url: "chrome://newtab/" } });
-    await new Promise((r) => setTimeout(r, 80));
-
-    assert.equal(daemon.getStatus().windowGuard.rescuedUserTabs, 1);
-    assert.ok(closedTargets.includes("stray-newtab"));
-    assert.equal(targets.has("created-1"), true);
-    assert.equal(windowBounds.get(targets.get("created-1").windowId).windowState, "maximized");
-
-    // 3) User closes all normal windows while worker tab is BUSY -> daemon MUST NOT close ghost-worker
-    workerTabBusy = true;
-    for (const [tid, t] of [...targets.entries()]) {
-      if (t.windowId !== workerWinId) {
-        targets.delete(tid);
-        emitEvent("Target.targetDestroyed", { targetId: tid });
-      }
+    for (const issue of ["targets", "window", "attach", "evaluate", "malformed", "exception", "busy"]) {
+      fault = issue;
+      await recheck();
+      assert.deepEqual(closedTargets, [], fault);
+      assert.deepEqual(JSON.parse(await fsp.readFile(workerStateFile, "utf8")), savedWorker, fault);
     }
-    await new Promise((r) => setTimeout(r, 150));
-    assert.equal(daemon.getStatus().windowGuard.reapedOrphanWorkers, 0);
-    assert.equal(targets.has("w-gemini"), true);
+    fault = null;
+    duringProbe = (resume) => {
+      targets.set(stray.targetId, stray);
+      resume();
+    };
+    await recheck();
+    assert.ok(targets.delete("stray"));
 
-    // 4) Once worker tab finishes (idle) and another destroy/check triggers -> orphan ghost-worker is cleanly reaped
-    workerTabBusy = false;
-    emitEvent("Target.targetDestroyed", { targetId: "some-closed-tab" });
-    await new Promise((r) => setTimeout(r, 150));
-    assert.equal(daemon.getStatus().windowGuard.reapedOrphanWorkers, 1);
-    assert.equal(targets.has("w-anchor"), false);
-    assert.equal(targets.has("w-gemini"), false);
+    const newerState = { ...savedWorker, updated: true };
+    duringProbe = (resume) => {
+      fs.writeFileSync(workerStateFile, JSON.stringify(newerState));
+      resume();
+    };
+    await recheck();
+    assert.deepEqual(JSON.parse(await fsp.readFile(workerStateFile, "utf8")), newerState);
+
+    let resumeProbe;
+    duringProbe = (resume) => { resumeProbe = resume; };
+    const checking = recheck();
+    await waitFor(() => Boolean(resumeProbe));
+    const client = await connectDaemonTransport({ stateFile, connectTimeoutMs: 2000 });
+    try {
+      assert.equal(client.meta.browserKey, browserKey);
+      resumeProbe();
+      await checking;
+      assert.deepEqual(closedTargets, []);
+    } finally {
+      client.close();
+    }
+    await waitFor(() => daemon.getStatus().clientCount === 0);
+
+    fault = "close";
+    await recheck();
+    assert.deepEqual(closedTargets, ["w-gemini"]);
+    assert.equal(targets.has("w-gemini"), true);
+    fault = "anchor";
+    await recheck();
+    assert.deepEqual(closedTargets, ["w-gemini", "w-gemini", "w-anchor"]);
+    assert.equal(targets.has("w-anchor"), true);
+    assert.equal(guard().reapedOrphanWorkers, 0);
+    assert.deepEqual(JSON.parse(await fsp.readFile(workerStateFile, "utf8")), newerState);
+
+    fault = null;
+    await recheck();
+    assert.equal(guard().reapedOrphanWorkers, 1);
+    assert.equal(targets.size, 0);
     assert.equal(fs.existsSync(workerStateFile), false);
-    assert.ok(setBoundsCalls.length >= 2);
+    assert.deepEqual(mutations, []);
+    assert.ok(probedTargets.every((id) => id === "w-gemini"));
   } finally {
     await daemon.shutdown();
     await fsp.rm(tmpDir, { recursive: true, force: true });
@@ -3254,6 +3548,56 @@ test("Deep Research completion suppresses false plan_ready and active DR is prot
   assert.equal(rDr.status, "completed");
   assert.equal(stops2, 0);
   assert.ok(reloads2 >= 2, `expected periodic silent reloads during long DR, got ${reloads2}`);
+
+  // Active Deep Research must NEVER falsely finalize/complete even if Stop button disappears (isStreaming: false)
+  let clock3 = 0;
+  let polls3 = 0;
+  let closed3 = false;
+  const rDrNoStop = await waitForGeminiSession({
+    sessionKey: "dr-no-stop-guard-1",
+    pollMs: 100,
+    maxPollMs: 100,
+    stallReloadMs: 0,
+    stallTimeoutMs: 0,
+    stableTicksRequired: 2,
+    closeTabOnComplete: true,
+    deps: {
+      nowFn: () => clock3,
+      sleepFn: async (ms) => { clock3 += ms; },
+      pollFn: async () => {
+        polls3++;
+        if (polls3 <= 4) {
+          return {
+            ok: true,
+            url: "https://gemini.google.com/app/dr314",
+            respCount: 2,
+            isStreaming: false,
+            isDeepResearchActive: false,
+            activityHash: "dr-314-idle",
+            responseChars: 60,
+            responseText: "我这就开始。研究完成后，我会告诉你。在此期间，你可以离开这个对话。\n\n示例行业财报事实核查\n正在研究 314 个网站…",
+            confirmationCards: [],
+          };
+        }
+        return {
+          ok: true,
+          url: "https://gemini.google.com/app/dr314",
+          respCount: 2,
+          isStreaming: false,
+          isDeepResearchActive: false,
+          activityHash: "dr-314-done",
+          responseChars: 120,
+          responseText: "I've completed your research. Here is the full report.",
+          confirmationCards: [],
+        };
+      },
+      closeTabFn: async () => { closed3 = true; return true; },
+    },
+  });
+  assert.equal(rDrNoStop.status, "completed");
+  assert.ok(polls3 >= 6, `expected wait loop to stay alive through active DR without Stop button, got polls=${polls3}`);
+  assert.match(rDrNoStop.responseText, /completed your research/i);
+  assert.equal(closed3, true);
 });
 
 test("upsertSession preserves valid Gemini /app/<id> URL against bare /app overwrites", async () => {
@@ -3324,7 +3668,7 @@ test("universal window bounds detector catches off-edge/tiny-corner windows whil
   assert.equal(isWorkerRestoredBoundsAbnormal({ left: 1900, top: 960, width: 420, height: 300, windowState: "minimized" }), true);
 });
 
-test("openWorkerTab passes healthy normal bounds and sanitizes abnormal inherited minimized-worker bounds on create and close", async () => {
+test("openWorkerTab requests healthy initial bounds without restoring a minimized worker on create or close", async () => {
   const mockWs = new EventTarget();
   mockWs.readyState = 1;
   mockWs.send = () => {};
@@ -3341,12 +3685,8 @@ test("openWorkerTab passes healthy normal bounds and sanitizes abnormal inherite
   client.writeWorkerState = async (s) => { savedState = s; };
   client.listPages = async () => [...pages];
   client.attachTab = async (tid) => ({ targetId: tid, sessionId: `sid-${tid}` });
-  client.evalJs = async (_sid, expr) => {
-    if (String(expr).includes("window.open")) {
-      pages.push({ targetId: "tab-1", url: "about:blank", title: "" });
-    }
-    return undefined;
-  };
+  client.evalJs = async (_sid, expr) => assert.doesNotMatch(expr, /window\.open/);
+  client._probeTabBusyState = async () => "idle";
   client.navigateTab = async () => {};
   client.closeTab = async (tid) => {
     const idx = pages.findIndex((p) => p.targetId === tid);
@@ -3355,8 +3695,9 @@ test("openWorkerTab passes healthy normal bounds and sanitizes abnormal inherite
   client.call = async (method, params) => {
     if (method === "Target.createTarget") {
       createTargetCalls.push(params);
-      pages.push({ targetId: "anchor-1", url: params.url, title: "" });
-      return { targetId: "anchor-1" };
+      const targetId = params.newWindow ? "anchor-1" : "tab-1";
+      pages.push({ targetId, url: params.url, title: "" });
+      return { targetId };
     }
     if (method === "Browser.getWindowForTarget") {
       return { windowId: 501, bounds: { ...workerWinBounds } };
@@ -3375,106 +3716,179 @@ test("openWorkerTab passes healthy normal bounds and sanitizes abnormal inherite
   assert.equal(createTargetCalls[0].width, HEALTHY_WORKER_NORMAL_BOUNDS.width);
   assert.equal(createTargetCalls[0].height, HEALTHY_WORKER_NORMAL_BOUNDS.height);
   assert.equal(createTargetCalls[0].windowState, "minimized");
-  // Abnormal inherited bounds (1950,980 320x240) must be sanitized to healthy normal bounds then re-minimized
-  assert.equal(workerWinBounds.left, HEALTHY_WORKER_NORMAL_BOUNDS.left);
-  assert.equal(workerWinBounds.width, HEALTHY_WORKER_NORMAL_BOUNDS.width);
+  assert.equal(createTargetCalls.length, 2);
+  assert.ok(createTargetCalls.every((c) => c.background === true));
+  assert.equal(setBoundsCalls.length, 0);
   assert.equal(workerWinBounds.windowState, "minimized");
 
-  // If user later shrunk worker window into bottom-right corner before closeWorkerWindow, sanitize before close
   workerWinBounds = { left: 1920, top: 960, width: 300, height: 220, windowState: "minimized" };
-  const beforeCloseCalls = setBoundsCalls.length;
-  await client.closeWorkerWindow();
-  assert.ok(setBoundsCalls.length >= beforeCloseCalls + 2);
-  assert.equal(workerWinBounds.left, HEALTHY_WORKER_NORMAL_BOUNDS.left);
-  assert.equal(workerWinBounds.width, HEALTHY_WORKER_NORMAL_BOUNDS.width);
+  assert.equal((await client.closeWorkerWindow()).closedTabs, 2);
+  assert.equal(pages.length, 0);
+  assert.equal(setBoundsCalls.length, 0);
 });
 
-test("daemon universal windowGuard cleans stale worker-window.json and rescues tiny bottom-right user windows after reboot", async () => {
+test("daemon universal windowGuard preserves uncertain state and leaves user window repairs to worker-rescue", async () => {
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "gwb-guard-reboot-"));
   const stateFile = path.join(tmpDir, "daemon.json");
   const workerStateFile = path.join(tmpDir, "worker-window.json");
-
-  // Simulate stale pre-reboot ghost-worker state file whose window no longer exists in Chrome
-  await fsp.writeFile(
-    workerStateFile,
-    JSON.stringify({
-      mode: "ghost-worker",
-      windowId: 99999,
-      anchorTargetId: "dead-anchor-before-reboot",
-      parkedBounds: { left: 2193, top: 1233 },
-    }),
-    "utf8"
-  );
+  const staleWorker = {
+    mode: "ghost-worker",
+    windowId: 99999,
+    anchorTargetId: "dead-anchor-before-reboot",
+    parkedBounds: { left: 2193, top: 1233 },
+  };
+  await fsp.writeFile(workerStateFile, JSON.stringify(staleWorker));
 
   const targets = new Map([
     ["u-reboot-tiny", { targetId: "u-reboot-tiny", type: "page", url: "chrome://newtab/", windowId: 301 }],
     ["u-half-screen", { targetId: "u-half-screen", type: "page", url: "https://example.com/", windowId: 302 }],
   ]);
   const windowBounds = new Map([
-    // Tiny window stuck in bottom-right corner after reboot
     [301, { left: 1760, top: 870, width: 430, height: 310, windowState: "normal" }],
-    // Legitimate right-half side-by-side user window
     [302, { left: 1097, top: 0, width: 1098, height: 1187, windowState: "normal" }],
+    [303, { left: 1780, top: 890, width: 430, height: 310, windowState: "minimized" }],
   ]);
-  let mockWs = null;
-
+  const mutations = [];
+  const closeRequests = [];
+  const attachments = [];
+  let fault = "targets";
+  let allowClose = false;
+  let mockWs;
+  let wsUrl = "ws://127.0.0.1:9222/devtools/browser/after-reboot";
   const daemon = await createDaemonServer({
     stateFile,
     workerStateFile,
     enableWindowGuard: true,
-    heartbeatMs: 0,
+    heartbeatMs: 30,
+    idleWorkerWindowCloseMs: 30,
     upstreamFactory: async () => {
-      mockWs = new EventTarget();
-      mockWs.readyState = 1;
-      mockWs.close = () => { mockWs.readyState = 3; };
-      mockWs.send = (raw) => {
-        const msg = JSON.parse(raw);
-        const reply = (result) => {
-          queueMicrotask(() => {
-            mockWs.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ id: msg.id, result }) }));
-          });
-        };
-        if (msg.method === "Target.setDiscoverTargets") return reply({});
-        if (msg.method === "Target.getTargets") {
-          return reply({ targetInfos: [...targets.values()].map(({ windowId: _w, ...rest }) => rest) });
+      const ws = new EventTarget();
+      mockWs = ws;
+      ws.readyState = 1;
+      ws.close = () => {
+        ws.readyState = 3;
+        ws.dispatchEvent(new Event("close"));
+      };
+      ws.send = (raw) => {
+        const { id, method, params } = JSON.parse(raw);
+        const respond = (msg) => queueMicrotask(() =>
+          ws.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ id, ...msg }) }))
+        );
+        const reply = (result) => respond({ result });
+        if (method === "Target.getTargets") {
+          if (fault === "targets") return respond({ error: { message: "targets unavailable" } });
+          if (fault === "malformed") return reply({});
+          return reply({ targetInfos: [...targets.values()].map(({ windowId, ...info }) => info) });
         }
-        if (msg.method === "Browser.getWindowForTarget") {
-          const t = targets.get(msg.params?.targetId);
-          return reply(t ? { windowId: t.windowId, bounds: windowBounds.get(t.windowId) } : {});
+        if (method === "Browser.getWindowForTarget") {
+          const winId = targets.get(params.targetId)?.windowId;
+          if (fault === "window") return reply({});
+          return reply({ windowId: winId, bounds: windowBounds.get(winId) });
         }
-        if (msg.method === "Browser.getWindowBounds") {
-          return reply({ bounds: windowBounds.get(msg.params?.windowId) });
+        if (method === "Target.closeTarget") {
+          closeRequests.push(params.targetId);
+          if (allowClose) targets.delete(params.targetId);
+          return reply({ success: allowClose });
         }
-        if (msg.method === "Browser.setWindowBounds") {
-          const cur = windowBounds.get(msg.params.windowId) || {};
-          windowBounds.set(msg.params.windowId, { ...cur, ...msg.params.bounds });
-          return reply({});
+        if (method === "Browser.setWindowBounds") {
+          mutations.push([method, params.windowId]);
+          windowBounds.set(params.windowId, { ...windowBounds.get(params.windowId), ...params.bounds });
         }
-        if (msg.method === "Target.attachToTarget") return reply({ sessionId: `sid-${msg.params.targetId}` });
-        if (msg.method === "Target.detachFromTarget") return reply({});
-        if (msg.method === "Runtime.evaluate") {
+        if (["Target.activateTarget", "Target.createTarget", "Echo.oldClient"].includes(method)) {
+          mutations.push([method, params.targetId]);
+        }
+        if (method === "Target.attachToTarget") {
+          attachments.push(params.targetId);
+          return reply({ sessionId: `sid-${params.targetId}` });
+        }
+        if (method === "Runtime.evaluate") {
           return reply({ result: { value: { left: 0, top: 0, width: 2195, height: 1187 } } });
         }
         return reply({});
       };
-      return { ws: mockWs, wsUrl: "ws://127.0.0.1:9222/devtools/browser/mock" };
+      return { ws, wsUrl };
     },
   });
 
+  const guard = () => daemon.getStatus().windowGuard;
+  const waitFor = async (check) => {
+    const deadline = Date.now() + 3000;
+    while (!check()) {
+      assert.ok(Date.now() < deadline, "timed out waiting for heartbeat");
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  };
+  const waitForHeartbeats = async (count = 2) => {
+    const before = guard().scans;
+    await waitFor(() => guard().scans >= before + count);
+  };
+
   try {
     await daemon.ensureUpstream();
-    await new Promise((r) => setTimeout(r, 80));
+    for (const issue of ["targets", "malformed", "window"]) {
+      fault = issue;
+      await waitForHeartbeats();
+      assert.deepEqual(JSON.parse(await fsp.readFile(workerStateFile, "utf8")), staleWorker);
+    }
 
-    // Stale pre-reboot worker-window.json was auto-cleaned
+    const main = { mode: "main-tabs", defaultTargetId: "gone" };
+    await fsp.writeFile(workerStateFile, JSON.stringify(main));
+    fault = null;
+    await waitForHeartbeats();
+    assert.deepEqual(JSON.parse(await fsp.readFile(workerStateFile, "utf8")), main);
+    const otherBrowser = { ...staleWorker, browserKey: "111111111111111111111111" };
+    await fsp.writeFile(workerStateFile, JSON.stringify(otherBrowser));
+    await waitForHeartbeats();
+    assert.deepEqual(JSON.parse(await fsp.readFile(workerStateFile, "utf8")), otherBrowser);
+    await fsp.writeFile(workerStateFile, JSON.stringify(staleWorker));
+    await waitFor(() => !fs.existsSync(workerStateFile));
+    assert.equal(guard().observedUserWindows, 2);
+    assert.equal(guard().rescuedUserWindows, 0);
+
+    const anchorUrl = "about:blank#gwb-anchor-0123456789abcdef01234567";
+    const worker = { mode: "minimized-worker", windowId: 303, anchorTargetId: "w-anchor", anchorUrl };
+    const anchor = { type: "page", url: anchorUrl, windowId: 303 };
+    targets.set("w-anchor", { ...anchor, targetId: "w-anchor" });
+    targets.set("other-anchor", { ...anchor, targetId: "other-anchor" });
+    await fsp.writeFile(workerStateFile, JSON.stringify(worker));
+    await waitForHeartbeats(4);
+    assert.deepEqual(closeRequests, []);
+    targets.delete("other-anchor");
+    targets.get("w-anchor").url = "about:blank#gwb-anchor";
+    await waitForHeartbeats(4);
+    assert.deepEqual(closeRequests, []);
+    targets.get("w-anchor").url = anchorUrl;
+    await waitFor(() => closeRequests.length > 0);
+    assert.equal(guard().reapedEmptyIdleWorkers, 0);
+    assert.deepEqual(JSON.parse(await fsp.readFile(workerStateFile, "utf8")), worker);
+    allowClose = true;
+    await waitFor(() => guard().reapedEmptyIdleWorkers === 1);
+    assert.ok(closeRequests.every((id) => id === "w-anchor"));
     assert.equal(fs.existsSync(workerStateFile), false);
-    // Tiny bottom-right window 301 was rescued & maximized
-    assert.equal(daemon.getStatus().windowGuard.rescuedUserWindows, 1);
-    assert.equal(windowBounds.get(301).left, 80);
-    assert.equal(windowBounds.get(301).top, 60);
-    assert.equal(windowBounds.get(301).windowState, "maximized");
-    // Legitimate half-screen window 302 was NOT touched
-    assert.equal(windowBounds.get(302).left, 1097);
-    assert.equal(windowBounds.get(302).windowState, "normal");
+    assert.deepEqual(mutations, []);
+    assert.deepEqual(attachments, []);
+    assert.equal(windowBounds.get(301).windowState, "normal");
+
+    const transport = await connectDaemonTransport({ stateFile, connectTimeoutMs: 2000 });
+    const client = new CdpClient(transport, transport.meta);
+    client.readWorkerState = async () => null;
+    try {
+      const result = await client.rescueOffscreenUserWindows({ openIfNone: false });
+      assert.equal(result.rescuedCount, 1);
+      assert.deepEqual(mutations, [
+        ["Browser.setWindowBounds", 301],
+        ["Browser.setWindowBounds", 301],
+        ["Target.activateTarget", "u-reboot-tiny"],
+      ]);
+      assert.equal(windowBounds.get(301).windowState, "maximized");
+      assert.equal(windowBounds.get(302).windowState, "normal");
+      wsUrl += "-rotated";
+      mockWs.close();
+      await assert.rejects(client.call("Echo.oldClient", {}, undefined, 2000), (err) => err.code === "CDP_CLOSED");
+      assert.equal(mutations.length, 3);
+    } finally {
+      await client.close();
+    }
   } finally {
     await daemon.shutdown();
     await fsp.rm(tmpDir, { recursive: true, force: true });
@@ -4338,7 +4752,10 @@ test("zero-flash idle tab reuse, Enter hasText guard, and global task concurrenc
   assert.equal(resolveMaxConcurrentTasks(undefined, { env: { GWB_MAX_CONCURRENT_TASKS: "2" }, config: { maxConcurrentTasks: 6 } }), 2);
 });
 
-test("Scheme A main-tabs pooling, fail-closed unknown probe, Canvas Markdown tables, DR hard/chart stall, and bare session prune", async () => {
+test("Scheme A main-tabs pooling, fail-closed unknown probe, Canvas Markdown tables, DR hard/chart stall, and bare session prune", async (t) => {
+  const previousMode = process.env.GWB_WINDOW_MODE;
+  process.env.GWB_WINDOW_MODE = "main";
+  t.after(() => { process.env.GWB_WINDOW_MODE = previousMode; });
   // 1) _probeTabBusyState returns "unknown" on CDP error; _isWorkerTabBusy fails closed; countActiveHeavyGeminiJobs counts uncertain
   const probeClient = Object.create(CdpClient.prototype);
   probeClient.attachedSessions = new Map();
@@ -4413,16 +4830,25 @@ test("Scheme A main-tabs pooling, fail-closed unknown probe, Canvas Markdown tab
   mainState.tabs["gemini:s1"].lastUsedAt = Date.now() - 60 * 60 * 1000;
   mainState.tabs["gemini:s2"].lastUsedAt = Date.now() - 60 * 60 * 1000;
   const pruneRes = await mainClient.pruneIdleWorkerTabs({ idleMs: 30 * 60 * 1000 });
-  assert.equal(MAIN_IDLE_KEEP_SLOTS, 6);
-  assert.equal(pruneRes.closedCount, 0);
-  assert.equal(pruneRes.resetCount, 1);
-  assert.equal(mainPages.find((p) => p.targetId === "mt-2")?.url, GWB_MAIN_IDLE_URL);
+  assert.equal(MAIN_IDLE_KEEP_SLOTS, 1);
+  // With 2 active slots (mt-1 unknown + mt-2 idle) and MAIN_IDLE_KEEP_SLOTS=1, mt-2 closes down to 1 remaining slot;
+  // when 1 active slot remains, it resets to blank slot and is reused before spawning.
+  assert.equal(pruneRes.closedCount, 1);
+  assert.equal(pruneRes.resetCount, 0);
   assert.equal(pruneRes.kept.find((k) => k.tabKey === "gemini:s1")?.reason, "busy_probe_unknown");
 
-  // Blank slot is immediately reused before spawning a 3rd tab
+  // Re-add one idle slot as the sole remaining slot -> resets to about:blank#gwb-idle and is reused immediately
+  mainPages.splice(0, mainPages.length, { targetId: "mt-sole", url: "https://gemini.google.com/app/done", title: "Done" });
+  mainState.tabs = { "gemini:sole": { targetId: "mt-sole", url: "https://gemini.google.com/app/done", lastUsedAt: Date.now() - 60 * 60 * 1000 } };
+  const solePrune = await mainClient.pruneIdleWorkerTabs({ idleMs: 30 * 60 * 1000 });
+  assert.equal(solePrune.closedCount, 0);
+  assert.equal(solePrune.resetCount, 1);
+  assert.equal(mainPages.find((p) => p.targetId === "mt-sole")?.url, GWB_MAIN_IDLE_URL);
+
+  // Blank slot is immediately reused before spawning a new tab
   const third = await mainClient._openMainPooledTab("https://gemini.google.com/app", { tabKey: "gemini:s3", settleMs: 0 });
   assert.equal(third.matchReason, "reusedBlankSlot");
-  assert.equal(third.targetId, "mt-2");
+  assert.equal(third.targetId, "mt-sole");
 
   // 3) extractImmersiveReportJsFn converts <table> to Markdown table instead of TSV
   const fnExpr = extractImmersiveReportJsFn();
@@ -4700,6 +5126,7 @@ test("v1.2.5 overnight field fixes: Drive folderPath/budget/exact-match, CDP det
     },
   });
   bareClient.writeWorkerState = async () => {};
+  bareClient.call = async () => ({ windowId: 1 });
   bareClient.listPages = async () => [
     { targetId: "b1", url: "https://gemini.google.com/app", title: "Google Gemini" },
     { targetId: "r1", url: "https://gemini.google.com/app/thread99", title: "Real Thread" },
@@ -4743,5 +5170,1120 @@ test("orchestrationMode config validation and wait instruction guardrails", asyn
     if (prevEnv === undefined) delete process.env.GWB_ORCHESTRATION_MODE;
     else process.env.GWB_ORCHESTRATION_MODE = prevEnv;
     await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("rclone-gdrive driver: flat folderUrl targeting, remote detection, secret blocking, and lsjson matching", async () => {
+  assert.equal(resolveRcloneDriveRemote("other:\ngdrive:\n"), "gdrive:");
+  assert.equal(resolveRcloneDriveRemote("other:\n"), null);
+  assert.equal(resolveRcloneDriveRemote("custom:\ngdrive:\n", "custom"), "custom:");
+
+  const flatArgs = buildRcloneUploadArgs({
+    absFile: "/tmp/notes.md",
+    remote: "gdrive:",
+    folderId: "1DemoFolderIdExample0000000000001",
+    folderPath: "",
+  });
+  assert.deepEqual(flatArgs, [
+    "copyto",
+    "--retries",
+    "2",
+    "--low-level-retries",
+    "3",
+    "--drive-root-folder-id",
+    "1DemoFolderIdExample0000000000001",
+    "/tmp/notes.md",
+    "gdrive:notes.md",
+  ]);
+
+  const subArgs = buildRcloneUploadArgs({
+    absFile: "/tmp/bundle.zip",
+    remote: "gdrive",
+    folderPath: "ai-collab/demo",
+  });
+  assert.deepEqual(subArgs, ["copyto", "--retries", "2", "--low-level-retries", "3", "/tmp/bundle.zip", "gdrive:ai-collab/demo/bundle.zip"]);
+
+  const listArgs = buildRcloneListArgs({ remote: "gdrive:", folderId: "1DemoFolderIdExample0000000000001", folderPath: "" });
+  assert.deepEqual(listArgs, ["lsjson", "--files-only", "--max-depth", "1", "--drive-root-folder-id", "1DemoFolderIdExample0000000000001", "gdrive:"]);
+
+  const matched = matchRcloneUploadedItems([{ Name: "notes.md", ID: "abc123def456", Size: 5840 }], ["notes.md", "missing.md"]);
+  assert.equal(matched[0].fileId, "abc123def456");
+  assert.equal(matched[0].size, 5840);
+  assert.equal(matched[0].url, "https://drive.google.com/file/d/abc123def456/view");
+  assert.equal(matched[1].fileId, null);
+  assert.ok(matched[1].verifyWarning);
+
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "gwb-rclone-"));
+  try {
+    const okFile = path.join(tmpDir, "demo.txt");
+    const secretFile = path.join(tmpDir, ".env");
+    await fsp.writeFile(okFile, "hello", "utf8");
+    await fsp.writeFile(secretFile, "SECRET=1", "utf8");
+
+    const blocked = await uploadFilesViaRclone({
+      files: [secretFile],
+      folderUrl: "https://drive.google.com/drive/folders/1DemoFolderIdExample0000000000001",
+      deps: { bin: "rclone", runCmd: async () => { throw new Error("should not run"); } },
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.code, "SECRET_FILE_BLOCKED");
+
+    const calls = [];
+    const res = await uploadFilesViaRclone({
+      files: [okFile],
+      folderUrl: "https://drive.google.com/drive/folders/1DemoFolderIdExample0000000000001",
+      deps: {
+        bin: "rclone",
+        runCmd: async (_bin, args) => {
+          calls.push(args);
+          if (args[0] === "listremotes") return { stdout: "gdrive:\n", stderr: "" };
+          if (args[0] === "copyto") return { stdout: "", stderr: "" };
+          if (args[0] === "lsjson") return { stdout: JSON.stringify([{ Name: "demo.txt", ID: "id999", Size: 5 }]), stderr: "" };
+          throw new Error(`unexpected ${args[0]}`);
+        },
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.channel, "rclone");
+    assert.equal(res.folderPath, "");
+    assert.equal(res.uploaded[0].fileId, "id999");
+    assert.equal(calls.length, 3);
+    assert.equal(calls[1].at(-1), "gdrive:demo.txt");
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("regression: post-reload structural progress disarms stallRecheck, auto-confirm-dr advances wait, and reload recaptcha fails fast", async () => {
+  // 1) Frozen 0-char Task reveals running subagents (resp 1 -> 2, chars 0 -> 249) after reload -> must NOT false-stall 60s later!
+  let clock = 0;
+  let reloads = 0;
+  let phase = "frozen";
+  const res = await waitForGeminiSession({
+    sessionKey: "reg-subagent-reload",
+    pollMs: 1000,
+    maxPollMs: 1000,
+    timeoutMs: 120000,
+    stallTimeoutMs: 10000,
+    taskZeroCharStallMs: 3000,
+    stallReloadMs: 20000,
+    stallRecheckMs: 2000,
+    maxStallReloadRetries: 2,
+    stableTicksRequired: 2,
+    deps: {
+      nowFn: () => clock,
+      sleepFn: async (ms) => {
+        clock += ms;
+        if (phase === "subagents" && clock >= 12000) phase = "done";
+      },
+      reloadFn: async () => {
+        reloads++;
+        phase = "subagents";
+        return { ok: true, reloaded: true };
+      },
+      pollFn: async () => {
+        if (phase === "frozen") {
+          return {
+            ok: true,
+            url: "https://gemini.google.com/app/task-subagent",
+            respCount: 1,
+            isStreaming: true,
+            planStep: "开始使用",
+            responseChars: 0,
+            responseText: "",
+            activityHash: "h-frozen",
+            subagents: { count: 0, running: false, latestIsDispatch: false, rows: [] },
+            confirmationCards: [],
+          };
+        }
+        if (phase === "subagents") {
+          return {
+            ok: true,
+            url: "https://gemini.google.com/app/task-subagent",
+            respCount: 2,
+            isStreaming: false,
+            planStep: "完成",
+            responseChars: 249,
+            responseText: "正在同步推进两路编译工作",
+            activityHash: "h-subagents",
+            subagents: {
+              count: 1,
+              sawParallelInTurn: true,
+              running: true,
+              latestIsDispatch: true,
+              rows: [{ text: "2 个子智能体正在运行", done: false, inLatest: true }],
+            },
+            confirmationCards: [],
+          };
+        }
+        return {
+          ok: true,
+          url: "https://gemini.google.com/app/task-subagent",
+          respCount: 3,
+          isStreaming: false,
+          planStep: "完成",
+          responseChars: 420,
+          responseText: "全部门禁已通过并生成交付压缩包",
+          activityHash: "h-done",
+          subagents: { count: 1, sawParallelInTurn: true, running: false, latestIsDispatch: false, rows: [{ text: "所有子智能体均已完成", done: true, inLatest: false }] },
+          confirmationCards: [],
+        };
+      },
+    },
+  });
+  assert.equal(reloads, 1);
+  assert.equal(res.status, "completed");
+  assert.equal(res.respCount, 3);
+
+  // 2) waitForGeminiSession with autoConfirmDeepResearch=true clicks Start Research and waits for final report
+  let drClock = 0;
+  let drConfirmed = 0;
+  const drRes = await waitForGeminiSession({
+    sessionKey: "reg-dr-autoconfirm",
+    pollMs: 500,
+    maxPollMs: 500,
+    timeoutMs: 30000,
+    stableTicksRequired: 2,
+    autoConfirmDeepResearch: true,
+    deps: {
+      nowFn: () => drClock,
+      sleepFn: async (ms) => { drClock += ms; },
+      confirmDrFn: async () => {
+        drConfirmed++;
+        return { ok: true, status: "started", minResponses: 2 };
+      },
+      pollFn: async () => {
+        if (drConfirmed === 0) {
+          return {
+            ok: true,
+            url: "https://gemini.google.com/app/dr-auto",
+            respCount: 1,
+            isStreaming: false,
+            hasDeepResearchPlanConfirm: true,
+            responseChars: 1200,
+            responseText: "这是我拟定的方案",
+            confirmationCards: [],
+          };
+        }
+        return {
+          ok: true,
+          url: "https://gemini.google.com/app/dr-auto",
+          respCount: 2,
+          isStreaming: false,
+          hasDeepResearchPlanConfirm: false,
+          responseChars: 8500,
+          responseText: "最终深度研究报告正文",
+          confirmationCards: [],
+        };
+      },
+    },
+  });
+  assert.equal(drConfirmed, 1);
+  assert.equal(drRes.status, "completed");
+  assert.equal(drRes.respCount, 2);
+
+  // 3) Reload hitting /sorry/ (BLOCKED_RECAPTCHA) must halt immediately with blocked_recaptcha instead of stalling
+  let capClock = 0;
+  const capRes = await waitForGeminiSession({
+    sessionKey: "reg-reload-sorry",
+    pollMs: 500,
+    maxPollMs: 500,
+    timeoutMs: 15000,
+    stallTimeoutMs: 1000,
+    stallReloadMs: 500,
+    deps: {
+      nowFn: () => capClock,
+      sleepFn: async (ms) => { capClock += ms; },
+      reloadFn: async () => {
+        const err = new Error("Stopped immediately: anti-bot/reCAPTCHA detected on /sorry/");
+        err.code = "BLOCKED_RECAPTCHA";
+        throw err;
+      },
+      pollFn: async () => ({
+        ok: true,
+        url: "https://gemini.google.com/app/dr-sorry",
+        respCount: 1,
+        isStreaming: true,
+        responseChars: 0,
+        responseText: "",
+        activityHash: "static",
+        confirmationCards: [],
+      }),
+    },
+  });
+  assert.equal(capRes.status, "blocked_recaptcha");
+  assert.equal(capRes.exitCode, 2);
+  assert.equal(capRes.actionRequired, true);
+});
+
+test("regression: syncPackedFilesToGdrive supports flat folderUrl, silent download allows JSON attachments, and silentDownload config validates", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "gwb-dl-reg-"));
+  try {
+    // 1) syncPackedFilesToGdrive with empty folderPath + folderUrl uploads directly into folderId
+    const f1 = path.join(tmpDir, "report.docx");
+    await fsp.writeFile(f1, "docx-bytes", "utf8");
+    const calls = [];
+    const cliRes = await syncPackedFilesToGdrive([f1], "", {
+      folderUrl: "https://drive.google.com/drive/folders/1DemoFolderIdExample0000000000001",
+      deps: {
+        runCmd: async (args) => {
+          calls.push(args);
+          if (args[0] === "readonly") return { stdout: JSON.stringify({ files: [] }), stderr: "" };
+          if (args[0] === "mutate" && args[1] === "upload") return { stdout: JSON.stringify({ id: "file_id_123456789012345" }), stderr: "" };
+          throw new Error(`unexpected ${args.join(" ")}`);
+        },
+      },
+    });
+    assert.equal(cliRes.ok, true);
+    assert.equal(cliRes.folderPath, "");
+    assert.equal(cliRes.folderId, "1DemoFolderIdExample0000000000001");
+    assert.equal(cliRes.uploaded[0].fileId, "file_id_123456789012345");
+    assert.ok(calls.some((c) => c[0] === "mutate" && c[1] === "upload" && c.includes("--parent") && c.includes("1DemoFolderIdExample0000000000001")));
+
+    // 2) capturePageDownload silent mode accepts application/json attachment from Page.downloadWillBegin
+    const outDir = path.join(tmpDir, "dl-out");
+    const jsonPayload = JSON.stringify({ ok: true, ledger: 42 });
+    const fakeWs = { addEventListener() {}, removeEventListener() {}, readyState: 1, close() {} };
+    const client = new CdpClient(fakeWs, { wsUrl: "ws://127.0.0.1:9222/devtools/browser/test-json" });
+    const listeners = new Map();
+    client.on = (method, cb) => {
+      if (!listeners.has(method)) listeners.set(method, new Set());
+      listeners.get(method).add(cb);
+      return () => listeners.get(method).delete(cb);
+    };
+    client.evalJs = async (_sid, expr) => {
+      if (expr.includes("window.__gwbSilentDl = state")) return true;
+      if (expr.includes("s.items.slice()")) return [];
+      return true;
+    };
+    let readDone = false;
+    client.call = async (method) => {
+      if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "F1" } } };
+      if (method === "Network.loadNetworkResource") {
+        return {
+          resource: {
+            success: true,
+            httpStatusCode: 200,
+            stream: "S1",
+            headers: {
+              "Content-Type": "application/json; charset=utf-8",
+              "Content-Disposition": 'attachment; filename="report_data.json"',
+            },
+          },
+        };
+      }
+      if (method === "IO.read") {
+        if (readDone) return { data: "", eof: true };
+        readDone = true;
+        return { data: Buffer.from(jsonPayload, "utf8").toString("base64"), base64Encoded: true, eof: true };
+      }
+      return {};
+    };
+    const dl = await client.capturePageDownload("sid-1", outDir, async () => {
+      for (const cb of listeners.get("Page.downloadWillBegin") || []) {
+        cb({ url: "https://contribution.usercontent.google.com/download?id=1", suggestedFilename: "report_data.json", frameId: "F1" }, "sid-1");
+      }
+    });
+    assert.equal(dl.silent, true);
+    assert.equal(dl.filename, "report_data.json");
+    assert.equal(await fsp.readFile(dl.path, "utf8"), jsonPayload);
+
+    // 3) silentDownload config key is accepted and validated
+    const cfgFile = path.join(tmpDir, "config.json");
+    await updateConfig({ silentDownload: false }, { configFile: cfgFile });
+    assert.equal(loadConfigSync(cfgFile).silentDownload, false);
+    await assert.rejects(() => updateConfig({ silentDownload: "maybe" }, { configFile: cfgFile }), /Invalid boolean/i);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("regression: _probeTabBusyState ignores Google Drive storage quota meter/percent and detects active upload tray", async () => {
+  let capturedExpr = "";
+  const client = new CdpClient({ addEventListener() {}, removeEventListener() {}, readyState: 1, close() {} }, { wsUrl: "ws://127.0.0.1:9222/devtools/browser/test-drive" });
+  client.call = async (method) => {
+    if (method === "Target.attachToTarget") return { sessionId: "s-drive" };
+    return {};
+  };
+  client.evalJs = async (_sid, expr) => {
+    capturedExpr = expr;
+    return false;
+  };
+  await client._probeTabBusyState("T-drive");
+  assert.ok(capturedExpr.includes("host === 'drive.google.com'"));
+  // Execute the probe expression against minimal Drive idle vs uploading DOM stubs
+  const runProbe = (hostname, elements, bodyText) => {
+    const fn = new Function("location", "document", `return (${capturedExpr});`);
+    return fn(
+      { hostname },
+      {
+        readyState: "complete",
+        body: { innerText: bodyText },
+        querySelectorAll(sel) {
+          return elements.filter((el) => sel.split(",").some((part) => el.matches.includes(part.trim())));
+        },
+      }
+    );
+  };
+  const mkEl = (matches, { text = "", visible = true, inNav = false, aria = "" } = {}) => ({
+    matches,
+    innerText: text,
+    textContent: text,
+    className: "",
+    getBoundingClientRect: () => (visible ? { width: 120, height: 24 } : { width: 0, height: 0 }),
+    closest: (q) => (inNav && /nav|navigation/.test(q) ? {} : null),
+    getAttribute: (k) => (k === "aria-label" ? aria : ""),
+  });
+
+  // Idle Google Drive tab with storage progressbar + "已用 15%" + completed upload toast -> MUST return false (idle)!
+  const driveIdle = runProbe(
+    "drive.google.com",
+    [
+      mkEl(['[role="progressbar"]'], { inNav: true, aria: "存储空间已用 15%" }),
+      mkEl(['[role="dialog"]', '[role="status"]'], { text: "已完成 1 项上传" }),
+    ],
+    "我的云端硬盘 已用 15%（共 2 TB） report_50%.docx"
+  );
+  assert.equal(driveIdle, false);
+
+  // Actively uploading Google Drive tab -> MUST return true (busy)!
+  const driveUploading = runProbe(
+    "drive.google.com",
+    [mkEl(['[role="dialog"]'], { text: "正在上传 1 项 还剩不到 1 分钟" })],
+    "正在上传 1 项"
+  );
+  assert.equal(driveUploading, true);
+
+  // Idle Flow tab with "50%" in prompt text and no progressbar -> MUST return false (idle)!
+  const flowIdle = runProbe("flow.google.com", [], "50% neon lighting portrait");
+  assert.equal(flowIdle, false);
+});
+
+test("v1.2.6 stability fixes: local wsUrl keeps daemon, multi-miss heartbeat, zombie busy-probe/force-stale prune, download timeout, sandbox error, Helium, and closeTabOnComplete", async () => {
+  // 1) shouldBypassDaemonForWsUrl routes local DevToolsActivePort URL through daemon (prevents Chrome 144+ popup spam)
+  const localWs = "ws://127.0.0.1:9222/devtools/browser/abc-123";
+  assert.equal(
+    shouldBypassDaemonForWsUrl({ env: { GWB_CHROME_WS_URL: localWs }, readLocalWsUrl: () => localWs }),
+    false
+  );
+  assert.equal(
+    shouldBypassDaemonForWsUrl({ env: { GWB_CHROME_WS_URL: "ws://10.0.0.5:9222/devtools/browser/remote" }, readLocalWsUrl: () => localWs }),
+    true
+  );
+  assert.equal(
+    shouldBypassDaemonForWsUrl({ env: { GWB_CHROME_WS_URL: localWs, GWB_NO_DAEMON: "1" }, readLocalWsUrl: () => localWs }),
+    true
+  );
+
+  // 2) Daemon heartbeat tolerates transient single timeout and only drops after heartbeatMaxMisses consecutive misses
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "gwb-hb-"));
+  const listeners = new Map();
+  let upstreamClosed = false;
+  let versionCalls = 0;
+  const fakeUpstream = {
+    readyState: 1,
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    send(raw) {
+      const msg = JSON.parse(raw);
+      if (msg.method === "Browser.getVersion") {
+        versionCalls++;
+        // Let first probe time out (miss 1), respond to second probe (resets misses to 0!)
+        if (versionCalls === 2) {
+          for (const fn of listeners.get("message") || []) {
+            fn({ data: JSON.stringify({ id: msg.id, result: { product: "Chrome/159" } }) });
+          }
+        }
+      }
+    },
+    close() { upstreamClosed = true; this.readyState = 3; },
+  };
+  const d = await createDaemonServer({
+    stateFile: path.join(tmpDir, "daemon.json"),
+    upstreamFactory: async () => ({ ws: fakeUpstream, wsUrl: "ws://127.0.0.1:9222/devtools/browser/hb-test" }),
+    enableWindowGuard: false,
+    heartbeatMs: 40,
+    heartbeatTimeoutMs: 25,
+    heartbeatMaxMisses: 3,
+  });
+  try {
+    await d.ensureUpstream();
+    await new Promise((r) => setTimeout(r, 170));
+    assert.equal(upstreamClosed, false, "single missed heartbeat must not close upstream Chrome WS");
+    assert.ok(versionCalls >= 2, `expected >=2 heartbeat probes, got ${versionCalls}`);
+  } finally {
+    await d.shutdown().catch(() => {});
+    await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+
+  // 3) _probeTabBusyState no longer false-positives on stopped/rate-limited Gemini turns
+  let capturedExpr = "";
+  const dialogCalls = [];
+  const wsEvents = new Map();
+  const cdp = new CdpClient(
+    {
+      readyState: 1,
+      addEventListener(t, fn) { wsEvents.set(t, fn); },
+      removeEventListener() {},
+      send() {},
+      close() {},
+    },
+    { wsUrl: localWs }
+  );
+  cdp.call = async (method, params, sid, timeoutMs) => {
+    if (method === "Target.attachToTarget") return { sessionId: "s-gem" };
+    if (method === "Page.handleJavaScriptDialog") {
+      dialogCalls.push({ params, sid });
+      return {};
+    }
+    if (method === "Network.loadNetworkResource") {
+      return { resource: { success: false, httpStatusCode: 500, netErrorName: `TIMEOUT_SEEN_${timeoutMs}` } };
+    }
+    return {};
+  };
+  cdp.evalJs = async (_sid, expr) => { capturedExpr = expr; return false; };
+  await cdp._probeTabBusyState("T-gem");
+  const runGeminiProbe = (elements) => {
+    const fn = new Function("location", "document", `return (${capturedExpr});`);
+    return fn(
+      { hostname: "gemini.google.com" },
+      {
+        readyState: "complete",
+        body: { innerText: "" },
+        querySelectorAll(sel) {
+          return elements.filter((el) => sel.split(",").some((part) => el.matches.includes(part.trim())));
+        },
+      }
+    );
+  };
+  const mkGemEl = (matches, { text = "", attr = {}, hasSpin = false } = {}) => ({
+    matches,
+    innerText: text,
+    textContent: text,
+    className: attr.className || "",
+    getBoundingClientRect: () => ({ width: 120, height: 28 }),
+    closest: () => null,
+    getAttribute: (k) => attr[k] || "",
+    querySelector: (s) => (hasSpin && /progressbar|spinner|aria-busy/.test(s) ? {} : null),
+  });
+  // Stopped turn (data-turn-status="stopped") with halted subagent row -> MUST be idle (false)
+  assert.equal(
+    runGeminiProbe([
+      mkGemEl(["model-response"], { text: "Partial output", attr: { "data-turn-status": "stopped" } }),
+      mkGemEl(["remy-subagents-status-row"], { text: "子智能体已停止" }),
+    ]),
+    false
+  );
+  // Rate-limited banner with no Stop button -> MUST be idle (false)
+  assert.equal(
+    runGeminiProbe([
+      mkGemEl(['[role="alert"]'], { text: "您已达到上限，将于 18:00 重置" }),
+      mkGemEl(["model-response"], { text: "", attr: { "data-turn-status": "pending" } }),
+    ]),
+    false
+  );
+  // Active streaming turn -> MUST be busy (true)
+  assert.equal(
+    runGeminiProbe([
+      mkGemEl(["model-response"], { text: "working...", attr: { "data-turn-status": "streaming" } }),
+    ]),
+    true
+  );
+
+  // 4) Global JS dialog guard auto-handles beforeunload/alert on attached GWB tabs
+  cdp._dialogGuardedSessions.add("s-gem");
+  const onMsg = wsEvents.get("message");
+  onMsg({ data: JSON.stringify({ method: "Page.javascriptDialogOpening", sessionId: "s-gem", params: { type: "beforeunload" } }) });
+  onMsg({ data: JSON.stringify({ method: "Page.javascriptDialogOpening", sessionId: "s-gem", params: { type: "alert" } }) });
+  assert.equal(dialogCalls.length, 2);
+  assert.equal(dialogCalls[0].params.accept, true);
+  assert.equal(dialogCalls[1].params.accept, false);
+
+  // 5) _streamNetworkResourceToStage honors >60s timeout instead of clamping to 60000ms
+  const dlRes = await cdp._streamNetworkResourceToStage("s-gem", "https://gemini.google.com/dl.zip", os.tmpdir(), {
+    frameId: "F1",
+    timeoutMs: 180000,
+  });
+  assert.equal(dlRes.reason, "TIMEOUT_SEEN_180000");
+
+  // 6) pruneIdleWorkerTabs supports forceStaleMs and sessionKeys filtering for zombie recovery
+  const nowMs = Date.now();
+  const zState = {
+    mode: "main-tabs",
+    windowId: null,
+    tabs: {
+      "gemini:z-frozen": { targetId: "tz1", url: "https://gemini.google.com/app/z1", lastUsedAt: nowMs - 2 * 60 * 60 * 1000 },
+      "gemini:z-fresh": { targetId: "tz2", url: "https://gemini.google.com/app/z2", lastUsedAt: nowMs - 2 * 60 * 1000 },
+    },
+  };
+  const zClient = Object.create(CdpClient.prototype);
+  const zClosed = [];
+  zClient.readWorkerState = async () => structuredClone(zState);
+  zClient.writeWorkerState = async (s) => { Object.assign(zState, structuredClone(s)); };
+  zClient.listPages = async () => [
+    { targetId: "tz1", url: "https://gemini.google.com/app/z1", title: "Frozen" },
+    { targetId: "tz2", url: "https://gemini.google.com/app/z2", title: "Fresh" },
+  ];
+  zClient._probeTabBusyState = async () => "unknown";
+  zClient.closeTab = async (id) => { zClosed.push(id); return true; };
+  const forced = await zClient._pruneIdleWorkerTabs("main", {
+    forceStaleMs: 60 * 60 * 1000,
+    nowMs,
+  });
+  assert.deepEqual(zClosed, ["tz1"]);
+  assert.equal(forced.closedCount, 1);
+  assert.equal(forced.kept.some((k) => k.tabKey === "gemini:z-fresh" && k.reason === "within_ttl"), true);
+
+  // 7) Helium model pattern, server overload error, sandbox File sync error, and waitForGeminiSession closeTabOnComplete
+  assert.ok(MODEL_PATTERNS.helium);
+  assert.equal(isModelErrorResponse("我们的服务器已达负载上限。请稍后再试。"), true);
+  assert.equal(isSandboxFileSyncErrorResponse("Encountered error: File sync error: failed to write a file to the sandbox filesystem"), true);
+  assert.equal(isSandboxFileSyncErrorResponse("File sync error: failed to write a file to the sandbox filesystem\n" + "x".repeat(5000)), false);
+  assert.equal(waitStatusExitCode("sandbox_file_sync_error"), 4);
+
+  let closedOnDone = 0;
+  const waitDone = await waitForGeminiSession({
+    sessionKey: "close-me",
+    conversationUrl: "https://gemini.google.com/app/done",
+    stableTicksRequired: 1,
+    pollMs: 5,
+    closeTabOnComplete: true,
+    deps: {
+      skipPersist: true,
+      sleepFn: async () => {},
+      pollFn: async () => ({
+        url: "https://gemini.google.com/app/done",
+        title: "Done",
+        respCount: 1,
+        isStreaming: false,
+        responseText: "All finished cleanly.",
+        responseChars: 21,
+        confirmationCards: [],
+        generatedFiles: [],
+      }),
+      closeTabFn: async () => { closedOnDone++; return true; },
+    },
+  });
+  assert.equal(waitDone.status, "completed");
+  assert.equal(waitDone.tabClosed, true);
+  assert.equal(closedOnDone, 1);
+
+  const waitSyncErr = await waitForGeminiSession({
+    sessionKey: "sync-err",
+    conversationUrl: "https://gemini.google.com/app/err",
+    stableTicksRequired: 1,
+    pollMs: 5,
+    deps: {
+      skipPersist: true,
+      sleepFn: async () => {},
+      pollFn: async () => ({
+        url: "https://gemini.google.com/app/err",
+        title: "SyncErr",
+        respCount: 1,
+        isStreaming: false,
+        responseText: "Encountered error in step execution: File sync error: failed to write a file to the sandbox filesystem",
+        responseChars: 102,
+        confirmationCards: [],
+        generatedFiles: [],
+      }),
+    },
+  });
+  assert.equal(waitSyncErr.status, "sandbox_file_sync_error");
+  assert.equal(waitSyncErr.exitCode, 4);
+  assert.equal(waitSyncErr.sandboxFileSyncError, true);
+
+  // 8) main-tabs closeWorkerTabByKey and pruneIdleWorkerTabs preserve 1 blank slot to avoid Chrome Saved Tab Group duplication
+  const prevMode = process.env.GWB_WINDOW_MODE;
+  process.env.GWB_WINDOW_MODE = "main";
+  try {
+    const mPages = [
+      { targetId: "m1", url: "https://gemini.google.com/app/a", title: "A" },
+      { targetId: "m2", url: "https://gemini.google.com/app/b", title: "B" },
+    ];
+    let mState = {
+      mode: "main-tabs",
+      windowId: null,
+      tabs: {
+        "gemini:a": { targetId: "m1", url: "https://gemini.google.com/app/a", lastUsedAt: Date.now() - 60000 },
+        "gemini:b": { targetId: "m2", url: "https://gemini.google.com/app/b", lastUsedAt: Date.now() - 30000 },
+      },
+    };
+    const mClosed = [];
+    const mNavigated = [];
+    const mClient = Object.create(CdpClient.prototype);
+    mClient._withPoolLock = async (_m, _a, fn) => fn();
+    mClient.readWorkerState = async () => structuredClone(mState);
+    mClient.writeWorkerState = async (s) => { mState = structuredClone(s); };
+    mClient.listPages = async () => [...mPages];
+    mClient._probeTabBusyState = async () => "idle";
+    mClient.attachTab = async (tid) => ({ sessionId: `sid-${tid}` });
+    mClient.navigateTab = async (sid, url) => {
+      const tid = sid.replace(/^sid-/, "");
+      mNavigated.push({ tid, url });
+      const idx = mPages.findIndex((p) => p.targetId === tid);
+      if (idx >= 0) {
+        if (url.startsWith(GWB_MAIN_CLOSE_PREFIX)) {
+          // Simulate gwb-tab-group extension ungrouping & removing the tab
+          mPages.splice(idx, 1);
+        } else {
+          mPages[idx].url = url;
+        }
+      }
+    };
+    mClient.closeTab = async (tid) => {
+      mClosed.push(tid);
+      const idx = mPages.findIndex((p) => p.targetId === tid);
+      if (idx >= 0) mPages.splice(idx, 1);
+      return true;
+    };
+
+    // Closing 1 of 2 tabs actually closes the extra tab
+    assert.equal(await mClient.closeWorkerTabByKey("gemini:a"), true);
+    assert.deepEqual(mClosed, ["m1"]);
+    assert.equal(mPages.length, 1);
+
+    // Closing the LAST remaining tab resets it to about:blank#gwb-idle instead of destroying the GWB group
+    assert.equal(await mClient.closeWorkerTabByKey("gemini:b"), true);
+    assert.deepEqual(mClosed, ["m1"]);
+    assert.equal(mPages.length, 1);
+    assert.equal(mPages[0].url, GWB_MAIN_IDLE_URL);
+    assert.equal(mState.tabs["main:idle"]?.targetId, "m2");
+
+    // pruneIdleWorkerTabs(allIdle) also preserves the last blank slot unless closeLastMainSlot is true
+    const keepLastPrune = await mClient._pruneIdleWorkerTabs("main", { allIdle: true });
+    assert.equal(keepLastPrune.closedCount, 0);
+    assert.equal(mPages.length, 1);
+
+    // Explicitly passing closeLastMainSlot uses closeTabCleanly (about:blank#gwb-close-*) so extension ungroups before close
+    const forceCloseLast = await mClient._pruneIdleWorkerTabs("main", { allIdle: true, closeLastMainSlot: true });
+    assert.equal(forceCloseLast.closedCount, 1);
+    assert.equal(mPages.length, 0);
+    assert.equal(mNavigated.some((n) => n.tid === "m2" && n.url.startsWith(GWB_MAIN_CLOSE_PREFIX)), true);
+  } finally {
+    if (prevMode === undefined) delete process.env.GWB_WINDOW_MODE;
+    else process.env.GWB_WINDOW_MODE = prevMode;
+  }
+});
+
+test("chromeProfile config & browserContextId pinning enforce exact profile and fail closed", async () => {
+  assert.equal(ALLOWED_CONFIG_KEYS.has("chromeProfile"), true);
+  assert.equal(resolveChromeProfile({ env: { GWB_CHROME_PROFILE: " Profile 1 " }, config: { chromeProfile: "Profile 8" } }), "Profile 1");
+  assert.equal(resolveChromeProfile({ env: {}, config: { chromeProfile: "  Work  " } }), "Work");
+  assert.equal(resolveChromeProfile({ env: {}, config: {} }), null);
+
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "gwb-prof-test-"));
+  const portFile = path.join(tmpDir, "DevToolsActivePort");
+  await fsp.writeFile(portFile, "9222\n/devtools/browser/test\n", "utf8");
+  await fsp.writeFile(
+    path.join(tmpDir, "Local State"),
+    JSON.stringify({
+      profile: {
+        info_cache: {
+          "Profile 1": { name: "Work", user_name: "alice@example.com" },
+          "Profile 8": { name: "Personal", user_name: "bob@example.com" },
+        },
+      },
+    }),
+    "utf8"
+  );
+
+  try {
+    const byDir = resolveLocalStateProfileSpec("Profile 1", { portFile });
+    assert.equal(byDir?.dirName, "Profile 1");
+    assert.equal(byDir?.email, "alice@example.com");
+    assert.equal(resolveLocalStateProfileSpec("ALICE@EXAMPLE.COM", { portFile })?.dirName, "Profile 1");
+    assert.equal(resolveLocalStateProfileSpec("Work", { portFile })?.dirName, "Profile 1");
+    assert.equal(resolveLocalStateProfileSpec("Profile 99", { portFile }), null);
+
+    // createTab passes browserContextId only when provided
+    const createCalls = [];
+    const client = new CdpClient({ addEventListener() {}, close() {}, send() {}, readyState: 1 });
+    client.call = async (method, params) => {
+      if (method === "Target.createTarget") {
+        createCalls.push(params);
+        return { targetId: `t-${createCalls.length}` };
+      }
+      if (method === "Target.attachToTarget") return { sessionId: `s-${createCalls.length}` };
+      return {};
+    };
+    await client.createTab("about:blank");
+    await client.createTab("about:blank", { browserContextId: "CTX-1" });
+    assert.equal("browserContextId" in createCalls[0], false);
+    assert.equal(createCalls[1].browserContextId, "CTX-1");
+
+    // resolveConfiguredBrowserContextId picks Profile 1 by email and excludes Profile 8
+    const pages = [
+      { targetId: "p8", url: "https://gemini.google.com/app/aaa", title: "Wrong", browserContextId: "CTX-8" },
+      { targetId: "p1", url: "https://gemini.google.com/app/bbb", title: "Right", browserContextId: "CTX-1" },
+    ];
+    client._probeTabAccountEmails = async (tid) =>
+      tid === "p1" ? ["alice@example.com"] : ["bob@example.com"];
+    const ctx = await client.resolveConfiguredBrowserContextId(pages, {
+      env: { GWB_CHROME_PROFILE: "Profile 1", GWB_DEVTOOLS_PORT_FILE: portFile },
+    });
+    assert.equal(ctx, "CTX-1");
+
+    // Fails closed if Profile 1 is not open
+    client._resolvedProfileCtx = null;
+    await assert.rejects(
+      () =>
+        client.resolveConfiguredBrowserContextId([pages[0]], {
+          env: { GWB_CHROME_PROFILE: "Profile 1", GWB_DEVTOOLS_PORT_FILE: portFile },
+        }),
+      { code: "CHROME_PROFILE_NOT_OPEN" }
+    );
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("daemon upgrade guard, WMI spawn command quoting, profile off override, and cold session pruning", async () => {
+  // 1) Profile env override off/none disables config.json pinning cleanly
+  assert.equal(resolveChromeProfile({ env: { GWB_CHROME_PROFILE: "off" }, config: { chromeProfile: "Profile 1" } }), null);
+  assert.equal(resolveChromeProfile({ env: { GWB_CHROME_PROFILE: "NONE" }, config: { chromeProfile: "Profile 1" } }), null);
+
+  // 2) shouldDeferDaemonUpgrade never kills live Chrome 144+ upstream WS, active leases, or sibling clients
+  const compatStatus = { browserKey: "abc", clientCount: 1, upstreamConnected: false };
+  assert.equal(shouldDeferDaemonUpgrade(compatStatus, { hasActiveLeases: false }), false);
+  assert.equal(shouldDeferDaemonUpgrade({ ...compatStatus, upstreamConnected: true }), true);
+  assert.equal(shouldDeferDaemonUpgrade(compatStatus, { hasActiveLeases: true }), true);
+  assert.equal(shouldDeferDaemonUpgrade({ ...compatStatus, clientCount: 2 }), true);
+  assert.equal(shouldDeferDaemonUpgrade({ ...compatStatus, upstreamConnected: true }, { forceUpgrade: true }), false);
+  assert.equal(shouldDeferDaemonUpgrade({ clientCount: 5, upstreamConnected: true }), false); // missing browserKey => incompatible
+
+  // 3) buildWindowsWmiSpawnCommand quotes spaces and preserves non-ASCII paths safely
+  const cmd = buildWindowsWmiSpawnCommand("C:\\Program Files\\nodejs\\node.exe", [
+    "C:\\Work\\测试项目\\google-web-bridge\\src\\lib\\daemon.mjs",
+    "--serve",
+    "--state-file",
+    "C:\\Users\\Test User\\.google-web-bridge\\daemon.json",
+  ]);
+  assert.ok(cmd.startsWith('"C:\\Program Files\\nodejs\\node.exe" '));
+  assert.ok(cmd.includes("C:\\Work\\测试项目\\google-web-bridge\\src\\lib\\daemon.mjs"));
+  assert.ok(cmd.includes('"C:\\Users\\Test User\\.google-web-bridge\\daemon.json"'));
+
+  // 4) pruneColdSessions archives entries > maxAgeDays to JSONL and compacts sessions.json
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "gwb-prune-test-"));
+  const stateFile = path.join(tmpDir, "sessions.json");
+  const archiveFile = path.join(tmpDir, "sessions_archive.jsonl");
+  const nowMs = Date.parse("2026-12-31T12:00:00.000Z");
+  await fsp.writeFile(
+    stateFile,
+    JSON.stringify(
+      {
+        version: 1,
+        sessions: {
+          old1: { key: "old1", updatedAt: "2026-12-10T00:00:00.000Z", url: "https://gemini.google.com/app/old1" },
+          old2: { key: "old2", updatedAt: "2026-12-15T00:00:00.000Z", url: "https://gemini.google.com/app/old2" },
+          fresh1: { key: "fresh1", updatedAt: "2026-12-30T12:00:00.000Z", url: "https://gemini.google.com/app/f1" },
+          fresh2: { key: "fresh2", updatedAt: "2026-12-31T11:00:00.000Z", url: "https://gemini.google.com/app/f2" },
+        },
+      },
+      null,
+      2
+    ),
+    "utf8"
+  );
+  try {
+    const dry = await pruneColdSessions({ maxAgeDays: 7, keepRecentMin: 1, stateFile, archiveFile, dryRun: true, nowMs });
+    assert.equal(dry.archivedCount, 2);
+    assert.equal(dry.remainingCount, 2);
+    const res = await pruneColdSessions({ maxAgeDays: 7, keepRecentMin: 1, stateFile, archiveFile, dryRun: false, nowMs });
+    assert.equal(res.archivedCount, 2);
+    assert.equal(res.remainingCount, 2);
+    const compactedRaw = await fsp.readFile(stateFile, "utf8");
+    assert.equal(compactedRaw.trim().includes("\n"), false); // compact single-line JSON
+    const parsed = JSON.parse(compactedRaw);
+    assert.deepEqual(Object.keys(parsed.sessions).sort(), ["fresh1", "fresh2"]);
+    const archivedLines = (await fsp.readFile(archiveFile, "utf8")).trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(archivedLines.length, 2);
+    assert.deepEqual(archivedLines.map((r) => r.key).sort(), ["old1", "old2"]);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("gwb-tab-group v1.0.5 prevents onUpdated loop, stays drag-safe, merges duplicates, and ungroups before close", async () => {
+  const vm = await import("node:vm");
+  const extPath = path.join(ROOT, "extensions", "gwb-tab-group", "background.js");
+  const source = await fsp.readFile(extPath, "utf8");
+
+  function makeHarness({ initialTabs = [], initialGroups = [], busyErrorOnce = false } = {}) {
+    let nextGroupId = 100;
+    const tabs = new Map(initialTabs.map((t) => [t.id, { autoDiscardable: true, groupId: -1, active: false, pinned: false, ...t }]));
+    const groups = new Map(initialGroups.map((g) => [g.id, { title: "", color: "grey", collapsed: false, windowId: 1, ...g }]));
+    const calls = {
+      groupUpdates: [],
+      groupMoves: [],
+      tabUpdates: [],
+      tabGroups: [],
+      tabUngroups: [],
+      tabRemoves: [],
+      order: [],
+    };
+    const listeners = {
+      tabCreated: [],
+      tabUpdated: [],
+      tabActivated: [],
+      groupCreated: [],
+      groupUpdated: [],
+      installed: [],
+      startup: [],
+    };
+    let busyLeft = busyErrorOnce ? 1 : 0;
+    const timers = [];
+
+    function makeBusyError() {
+      return new Error("Tabs cannot be edited right now (user may be dragging a tab).");
+    }
+
+    const chrome = {
+      tabGroups: {
+        TAB_GROUP_ID_NONE: -1,
+        async get(id) {
+          const g = groups.get(id);
+          if (!g) throw new Error(`No group ${id}`);
+          return { ...g };
+        },
+        async query(filter = {}) {
+          return [...groups.values()]
+            .filter((g) => (filter.windowId === undefined || g.windowId === filter.windowId))
+            .filter((g) => (filter.title === undefined || g.title === filter.title))
+            .map((g) => ({ ...g }));
+        },
+        async update(id, props) {
+          calls.groupUpdates.push({ id, props: { ...props } });
+          calls.order.push(`tabGroups.update:${id}`);
+          if (busyLeft > 0) {
+            busyLeft--;
+            throw makeBusyError();
+          }
+          const g = groups.get(id);
+          if (!g) throw new Error(`No group ${id}`);
+          Object.assign(g, props);
+          // Real Chrome emits onUpdated after tabGroups.update()
+          for (const fn of listeners.groupUpdated) fn({ ...g });
+          return { ...g };
+        },
+        async move(id, { index }) {
+          calls.groupMoves.push({ id, index });
+          calls.order.push(`tabGroups.move:${id}`);
+          if (busyLeft > 0) {
+            busyLeft--;
+            throw makeBusyError();
+          }
+          const g = groups.get(id);
+          if (!g) throw new Error(`No group ${id}`);
+          const winTabs = [...tabs.values()].filter((t) => t.windowId === g.windowId).sort((a, b) => a.index - b.index);
+          const groupTabs = winTabs.filter((t) => t.groupId === id);
+          const otherTabs = winTabs.filter((t) => t.groupId !== id);
+          otherTabs.splice(index, 0, ...groupTabs);
+          otherTabs.forEach((t, i) => { t.index = i; });
+          for (const fn of listeners.groupUpdated) fn({ ...g });
+          return { ...g };
+        },
+        onCreated: { addListener: (fn) => listeners.groupCreated.push(fn) },
+        onUpdated: { addListener: (fn) => listeners.groupUpdated.push(fn) },
+      },
+      tabs: {
+        async get(id) {
+          const t = tabs.get(id);
+          if (!t) throw new Error(`No tab ${id}`);
+          return { ...t };
+        },
+        async query(filter = {}) {
+          return [...tabs.values()]
+            .filter((t) => (filter.windowId === undefined || t.windowId === filter.windowId))
+            .filter((t) => (filter.groupId === undefined || t.groupId === filter.groupId))
+            .map((t) => ({ ...t }));
+        },
+        async update(id, props) {
+          calls.tabUpdates.push({ id, props: { ...props } });
+          calls.order.push(`tabs.update:${id}`);
+          const t = tabs.get(id);
+          if (!t) throw new Error(`No tab ${id}`);
+          Object.assign(t, props);
+          return { ...t };
+        },
+        async group({ groupId, createProperties, tabIds }) {
+          calls.tabGroups.push({ groupId, createProperties, tabIds: [...tabIds] });
+          calls.order.push(`tabs.group:${groupId ?? "new"}`);
+          if (busyLeft > 0) {
+            busyLeft--;
+            throw makeBusyError();
+          }
+          let gid = groupId;
+          if (gid === undefined) {
+            gid = nextGroupId++;
+            groups.set(gid, { id: gid, title: "", color: "grey", collapsed: false, windowId: createProperties?.windowId ?? 1 });
+            for (const fn of listeners.groupCreated) fn({ ...groups.get(gid) });
+          }
+          for (const tid of tabIds) {
+            const t = tabs.get(tid);
+            if (t) t.groupId = gid;
+          }
+          return gid;
+        },
+        async ungroup(tabIds) {
+          const list = Array.isArray(tabIds) ? tabIds : [tabIds];
+          calls.tabUngroups.push([...list]);
+          calls.order.push(`tabs.ungroup:${list.join(",")}`);
+          if (busyLeft > 0) {
+            busyLeft--;
+            throw makeBusyError();
+          }
+          for (const tid of list) {
+            const t = tabs.get(tid);
+            if (t) t.groupId = -1;
+          }
+        },
+        async remove(id) {
+          calls.tabRemoves.push(id);
+          calls.order.push(`tabs.remove:${id}`);
+          tabs.delete(id);
+        },
+        onCreated: { addListener: (fn) => listeners.tabCreated.push(fn) },
+        onUpdated: { addListener: (fn) => listeners.tabUpdated.push(fn) },
+        onActivated: { addListener: (fn) => listeners.tabActivated.push(fn) },
+      },
+      runtime: {
+        onInstalled: { addListener: (fn) => listeners.installed.push(fn) },
+        onStartup: { addListener: (fn) => listeners.startup.push(fn) },
+      },
+    };
+
+    const sandbox = {
+      chrome,
+      console,
+      setTimeout(fn, ms) {
+        const entry = { fn, ms, cleared: false };
+        timers.push(entry);
+        return entry;
+      },
+      clearTimeout(entry) {
+        if (entry) entry.cleared = true;
+      },
+    };
+    vm.runInNewContext(source, sandbox, { filename: extPath });
+    const flush = async () => {
+      for (let i = 0; i < 12; i++) await new Promise((r) => setImmediate(r));
+    };
+    const runTimers = async () => {
+      const pending = timers.splice(0).filter((t) => !t.cleared);
+      for (const t of pending) t.fn();
+      await flush();
+    };
+    return { tabs, groups, calls, listeners, timers, flush, runTimers };
+  }
+
+  // 1) Single healthy GWB group firing repeated onUpdated MUST produce 0 updates and 0 moves (no drag-killing loop!)
+  {
+    const h = makeHarness({
+      initialTabs: [
+        { id: 1, windowId: 1, index: 0, url: "https://x.com/home", active: true },
+        { id: 2, windowId: 1, index: 1, url: "https://gemini.google.com/app/abc", groupId: 10, autoDiscardable: false },
+      ],
+      initialGroups: [{ id: 10, windowId: 1, title: "GWB", color: "grey", collapsed: true }],
+    });
+    for (let i = 0; i < 5; i++) {
+      for (const fn of h.listeners.groupUpdated) fn({ id: 10, windowId: 1, title: "GWB", color: "grey", collapsed: true });
+    }
+    await h.flush();
+    assert.equal(h.calls.groupUpdates.length, 0);
+    assert.equal(h.calls.groupMoves.length, 0);
+  }
+
+  // 2) Concurrent creation of two #gwb-* tabs creates exactly 1 GWB group and sets title/color/collapsed cleanly
+  {
+    const h = makeHarness({
+      initialTabs: [
+        { id: 1, windowId: 1, index: 0, url: "https://x.com/home", active: true },
+        { id: 2, windowId: 1, index: 1, url: "about:blank#gwb-tab-aaa" },
+        { id: 3, windowId: 1, index: 2, url: "about:blank#gwb-tab-bbb" },
+      ],
+    });
+    for (const fn of h.listeners.tabCreated) {
+      fn({ ...h.tabs.get(2) });
+      fn({ ...h.tabs.get(3) });
+    }
+    await h.flush();
+    const gwbGroups = [...h.groups.values()].filter((g) => g.title === "GWB");
+    assert.equal(gwbGroups.length, 1);
+    assert.equal(gwbGroups[0].collapsed, true);
+    assert.equal(h.tabs.get(2).groupId, gwbGroups[0].id);
+    assert.equal(h.tabs.get(3).groupId, gwbGroups[0].id);
+    assert.equal(h.calls.groupUpdates.length, 1); // only set once on creation, no echo loop!
+    assert.equal(h.calls.groupMoves.length, 1);   // moved left once on creation
+    // Adding a tab that already has autoDiscardable: false does not call tabs.update again
+    h.calls.tabUpdates.length = 0;
+    for (const fn of h.listeners.tabCreated) fn({ ...h.tabs.get(2) });
+    await h.flush();
+    assert.equal(h.calls.tabUpdates.length, 0);
+  }
+
+  // 3) Duplicate live GWB groups get merged into 1, ungrouping duplicates first, then stay silent
+  {
+    const h = makeHarness({
+      initialTabs: [
+        { id: 1, windowId: 1, index: 0, url: "https://x.com/home", active: true },
+        { id: 2, windowId: 1, index: 1, url: "https://gemini.google.com/app/a", groupId: 10, autoDiscardable: false },
+        { id: 3, windowId: 1, index: 2, url: "https://gemini.google.com/app/b", groupId: 20, autoDiscardable: false },
+      ],
+      initialGroups: [
+        { id: 10, windowId: 1, title: "GWB", color: "grey", collapsed: true },
+        { id: 20, windowId: 1, title: "GWB", color: "grey", collapsed: false },
+      ],
+    });
+    for (const fn of h.listeners.groupCreated) fn({ ...h.groups.get(20) });
+    await h.flush();
+    assert.equal(h.tabs.get(2).groupId, 10);
+    assert.equal(h.tabs.get(3).groupId, 10);
+    assert.deepEqual(h.calls.tabUngroups, [[3]]);
+    assert.equal(h.calls.order.indexOf("tabs.ungroup:3") < h.calls.order.indexOf("tabs.group:10"), true);
+    assert.equal(h.calls.groupUpdates.length, 0); // primary already { GWB, grey, collapsed: true }
+  }
+
+  // 4) Close marker ungroups BEFORE removing, and backs off cleanly if user is dragging a tab
+  {
+    const h = makeHarness({
+      initialTabs: [
+        { id: 1, windowId: 1, index: 0, url: "https://x.com/home", active: true },
+        { id: 2, windowId: 1, index: 1, url: "about:blank#gwb-close-xyz", groupId: 10 },
+      ],
+      initialGroups: [{ id: 10, windowId: 1, title: "GWB", color: "grey", collapsed: true }],
+      busyErrorOnce: true,
+    });
+    for (const fn of h.listeners.tabUpdated) {
+      fn(2, { url: "about:blank#gwb-close-xyz" }, { ...h.tabs.get(2) });
+    }
+    await h.flush();
+    assert.equal(h.tabs.has(2), true); // deferred instead of skipping ungroup while user drags
+    assert.equal(h.timers.length, 1);
+    await h.runTimers();
+    assert.equal(h.tabs.has(2), false);
+    const lastUngroup = h.calls.order.lastIndexOf("tabs.ungroup:2");
+    const lastRemove = h.calls.order.lastIndexOf("tabs.remove:2");
+    assert.ok(lastUngroup >= 0 && lastRemove > lastUngroup);
+  }
+
+  // 5) onActivated collapses expanded unfocused GWB group once and ignores already-collapsed group
+  {
+    const h = makeHarness({
+      initialTabs: [
+        { id: 1, windowId: 1, index: 0, url: "https://x.com/home", active: true },
+        { id: 2, windowId: 1, index: 1, url: "https://gemini.google.com/app/a", groupId: 10 },
+      ],
+      initialGroups: [{ id: 10, windowId: 1, title: "GWB", color: "grey", collapsed: false }],
+    });
+    for (const fn of h.listeners.tabActivated) fn({ tabId: 1, windowId: 1 });
+    await h.flush();
+    assert.equal(h.groups.get(10).collapsed, true);
+    assert.equal(h.calls.groupUpdates.length, 1);
+    assert.deepEqual(h.calls.groupUpdates[0].props, { collapsed: true });
+    for (const fn of h.listeners.tabActivated) fn({ tabId: 1, windowId: 1 });
+    await h.flush();
+    assert.equal(h.calls.groupUpdates.length, 1);
   }
 });

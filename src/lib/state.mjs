@@ -5,9 +5,13 @@ import path from "node:path";
 import { BRIDGE_HOME, sleep, withBridgeLock } from "./lock.mjs";
 
 const STATE_FILE = path.join(BRIDGE_HOME, "sessions.json");
+const SESSIONS_ARCHIVE_FILE = path.join(BRIDGE_HOME, "sessions_archive.jsonl");
 const PACING_FILE = path.join(BRIDGE_HOME, "pacing.json");
 const CONFIG_FILE = path.join(BRIDGE_HOME, "config.json");
 export const MAX_COOLDOWN_HORIZON_MS = 14 * 24 * 60 * 60 * 1000;
+const AUTO_PRUNE_SESSION_THRESHOLD = 400;
+const AUTO_PRUNE_MAX_AGE_DAYS = 7;
+const AUTO_PRUNE_KEEP_RECENT_MIN = 200;
 
 export const ALLOWED_CONFIG_KEYS = new Set([
   "devtoolsPortFile",
@@ -16,6 +20,7 @@ export const ALLOWED_CONFIG_KEYS = new Set([
   "pythonBin",
   "windowMode",
   "persistCdp",
+  "silentDownload",
   "autoOutThresholdChars",
   "newChatPacingMs",
   "maxPoolTabs",
@@ -23,11 +28,12 @@ export const ALLOWED_CONFIG_KEYS = new Set([
   "taskConcurrencyWarnAt",
   "maxConcurrentTasks",
   "orchestrationMode",
+  "chromeProfile",
 ]);
 
 function normalizeAndValidateConfigValue(key, val) {
   if (val === undefined || val === null || val === "") return undefined;
-  if (key === "autoApproveTask" || key === "persistCdp") {
+  if (key === "autoApproveTask" || key === "persistCdp" || key === "silentDownload") {
     if (typeof val === "boolean") return val;
     const low = String(val).trim().toLowerCase();
     if (["true", "1", "yes", "on"].includes(low)) return true;
@@ -68,6 +74,10 @@ function normalizeAndValidateConfigValue(key, val) {
     }
     return Math.round(n);
   }
+  if (key === "chromeProfile") {
+    const trimmed = String(val).trim();
+    return trimmed || undefined;
+  }
   return String(val);
 }
 
@@ -99,7 +109,7 @@ export async function updateConfig(patch, { configFile = CONFIG_FILE } = {}) {
   if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
     throw new Error("Config patch must be a plain object");
   }
-  return withBridgeLock("state-db", { surface: "config", action: "update" }, async () => {
+  return withBridgeLock("state-config", { surface: "config", action: "update" }, async () => {
     const cur = await loadConfig(configFile);
     const next = { ...cur };
     const hasPortPatch = Object.prototype.hasOwnProperty.call(patch, "devtoolsPortFile");
@@ -151,10 +161,11 @@ async function readJsonSafe(filePath, fallback, { strictCorrupt = false } = {}) 
   return fallback;
 }
 
-async function writeJsonAtomic(filePath, data) {
+async function writeJsonAtomic(filePath, data, { compact = false } = {}) {
   await fsp.mkdir(path.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(3).toString("hex")}.tmp`;
-  await fsp.writeFile(tmp, JSON.stringify(data, null, 2) + "\n", "utf8");
+  const payload = compact ? JSON.stringify(data) + "\n" : JSON.stringify(data, null, 2) + "\n";
+  await fsp.writeFile(tmp, payload, "utf8");
   for (let i = 0; i < 5; i++) {
     try {
       await fsp.rename(tmp, filePath);
@@ -169,6 +180,32 @@ async function writeJsonAtomic(filePath, data) {
   }
 }
 
+function selectColdSessionKeys(sessionsMap, { maxAgeDays = AUTO_PRUNE_MAX_AGE_DAYS, keepRecentMin = AUTO_PRUNE_KEEP_RECENT_MIN, nowMs = Date.now(), excludeKeys = new Set() } = {}) {
+  const entries = Object.entries(sessionsMap || {});
+  if (entries.length <= keepRecentMin) return [];
+  const cutoffMs = nowMs - Math.max(0, Number(maxAgeDays) || 0) * 24 * 60 * 60 * 1000;
+  const sorted = entries
+    .map(([key, val]) => {
+      const ts = Date.parse(val?.updatedAt || val?.createdAt || "") || 0;
+      return { key, ts };
+    })
+    .sort((a, b) => b.ts - a.ts);
+  const protectedKeys = new Set(sorted.slice(0, Math.max(0, keepRecentMin)).map((e) => e.key));
+  const cold = [];
+  for (const { key, ts } of sorted) {
+    if (protectedKeys.has(key) || excludeKeys.has(key)) continue;
+    if (ts > 0 && ts < cutoffMs) cold.push(key);
+  }
+  return cold;
+}
+
+async function appendArchivedSessions(archiveFile, records) {
+  if (!records.length) return;
+  await fsp.mkdir(path.dirname(archiveFile), { recursive: true });
+  const lines = records.map((rec) => JSON.stringify({ ...rec, archivedAt: new Date().toISOString() })).join("\n") + "\n";
+  await fsp.appendFile(archiveFile, lines, "utf8");
+}
+
 export async function loadSessions() {
   return readJsonSafe(STATE_FILE, { version: 1, sessions: {} });
 }
@@ -181,7 +218,7 @@ export async function getSession(sessionKey) {
 
 export async function upsertSession(sessionKey, patch) {
   if (!sessionKey) return null;
-  return withBridgeLock("state-db", { surface: "state", action: "upsert" }, async () => {
+  return withBridgeLock("state-sessions", { surface: "state", action: "upsert" }, async () => {
     const db = await readJsonSafe(STATE_FILE, { version: 1, sessions: {} }, { strictCorrupt: true });
     const prev = db.sessions[sessionKey] || {
       key: sessionKey,
@@ -214,7 +251,19 @@ export async function upsertSession(sessionKey, patch) {
       updatedAt: new Date().toISOString(),
     };
     db.sessions[sessionKey] = next;
-    await writeJsonAtomic(STATE_FILE, db);
+    if (Object.keys(db.sessions).length > AUTO_PRUNE_SESSION_THRESHOLD) {
+      const coldKeys = selectColdSessionKeys(db.sessions, {
+        maxAgeDays: AUTO_PRUNE_MAX_AGE_DAYS,
+        keepRecentMin: AUTO_PRUNE_KEEP_RECENT_MIN,
+        excludeKeys: new Set([sessionKey]),
+      });
+      if (coldKeys.length > 0) {
+        const archivedRecords = coldKeys.map((k) => db.sessions[k]).filter(Boolean);
+        await appendArchivedSessions(SESSIONS_ARCHIVE_FILE, archivedRecords).catch(() => {});
+        for (const k of coldKeys) delete db.sessions[k];
+      }
+    }
+    await writeJsonAtomic(STATE_FILE, db, { compact: true });
     return next;
   });
 }
@@ -229,13 +278,51 @@ export async function listSessions({ surface, prefix } = {}) {
 }
 
 export async function deleteSession(sessionKey) {
-  return withBridgeLock("state-db", { surface: "state", action: "delete" }, async () => {
+  return withBridgeLock("state-sessions", { surface: "state", action: "delete" }, async () => {
     const db = await loadSessions();
     if (!(sessionKey in db.sessions)) return false;
     delete db.sessions[sessionKey];
-    await writeJsonAtomic(STATE_FILE, db);
+    await writeJsonAtomic(STATE_FILE, db, { compact: true });
     return true;
   });
+}
+
+export async function pruneColdSessions({
+  maxAgeDays = AUTO_PRUNE_MAX_AGE_DAYS,
+  keepRecentMin = AUTO_PRUNE_KEEP_RECENT_MIN,
+  stateFile = STATE_FILE,
+  archiveFile = SESSIONS_ARCHIVE_FILE,
+  dryRun = false,
+  nowMs = Date.now(),
+} = {}) {
+  const run = async () => {
+    const db = await readJsonSafe(stateFile, { version: 1, sessions: {} }, { strictCorrupt: true });
+    const coldKeys = selectColdSessionKeys(db.sessions, { maxAgeDays, keepRecentMin, nowMs });
+    if (dryRun) {
+      return {
+        dryRun: true,
+        totalBefore: Object.keys(db.sessions).length,
+        archivedCount: coldKeys.length,
+        remainingCount: Object.keys(db.sessions).length - coldKeys.length,
+        keys: coldKeys,
+      };
+    }
+    if (coldKeys.length > 0) {
+      const records = coldKeys.map((k) => db.sessions[k]).filter(Boolean);
+      await appendArchivedSessions(archiveFile, records);
+      for (const k of coldKeys) delete db.sessions[k];
+    }
+    await writeJsonAtomic(stateFile, db, { compact: true });
+    return {
+      dryRun: false,
+      totalBefore: Object.keys(db.sessions).length + coldKeys.length,
+      archivedCount: coldKeys.length,
+      remainingCount: Object.keys(db.sessions).length,
+      archiveFile,
+    };
+  };
+  if (dryRun) return run();
+  return withBridgeLock("state-sessions", { surface: "state", action: "prune-cold" }, run);
 }
 
 export async function pruneBareGeminiSessions({ dryRun = true } = {}) {
@@ -249,12 +336,12 @@ export async function pruneBareGeminiSessions({ dryRun = true } = {}) {
     const matched = Object.keys(db.sessions).filter((k) => isBare(db.sessions[k]));
     return { dryRun: true, count: matched.length, keys: matched };
   }
-  return withBridgeLock("state-db", { surface: "state", action: "prune-bare" }, async () => {
+  return withBridgeLock("state-sessions", { surface: "state", action: "prune-bare" }, async () => {
     const db = await loadSessions();
     const matched = Object.keys(db.sessions).filter((k) => isBare(db.sessions[k]));
     for (const k of matched) delete db.sessions[k];
     if (matched.length > 0) {
-      await writeJsonAtomic(STATE_FILE, db);
+      await writeJsonAtomic(STATE_FILE, db, { compact: true });
     }
     return { dryRun: false, count: matched.length, keys: matched };
   });
@@ -266,7 +353,7 @@ export async function pruneBareGeminiSessions({ dryRun = true } = {}) {
  */
 export async function waitForSurfacePacing(surface, minGapMs = 0) {
   if (!minGapMs || minGapMs <= 0) return 0;
-  const sleepMs = await withBridgeLock("state-db", { surface, action: "pacing" }, async () => {
+  const sleepMs = await withBridgeLock("state-pacing", { surface, action: "pacing" }, async () => {
     const pacing = await readJsonSafe(PACING_FILE, {});
     const now = Date.now();
     const lastTs = Number(pacing[surface] || 0);
@@ -282,7 +369,7 @@ export async function waitForSurfacePacing(surface, minGapMs = 0) {
 }
 
 export async function recordSurfaceAction(surface) {
-  return withBridgeLock("state-db", { surface, action: "record" }, async () => {
+  return withBridgeLock("state-pacing", { surface, action: "record" }, async () => {
     const pacing = await readJsonSafe(PACING_FILE, {});
     const now = Date.now();
     pacing[surface] = Math.max(now, Number(pacing[surface] || 0));
@@ -320,7 +407,7 @@ export async function setSurfaceCooldown(
     return null;
   }
   const normalizedReset = Math.round(numReset);
-  return withBridgeLock("state-db", { surface, action: "set-cooldown" }, async () => {
+  return withBridgeLock("state-pacing", { surface, action: "set-cooldown" }, async () => {
     const pacing = await readJsonSafe(pacingFile, {});
     const key = `cooldown:${surface}`;
     const prev = pacing[key];
@@ -345,7 +432,7 @@ export async function setSurfaceCooldown(
 
 export async function clearSurfaceCooldown(surface, { pacingFile = PACING_FILE } = {}) {
   if (!surface) return false;
-  return withBridgeLock("state-db", { surface, action: "clear-cooldown" }, async () => {
+  return withBridgeLock("state-pacing", { surface, action: "clear-cooldown" }, async () => {
     const pacing = await readJsonSafe(pacingFile, {});
     const key = `cooldown:${surface}`;
     if (!(key in pacing)) return false;

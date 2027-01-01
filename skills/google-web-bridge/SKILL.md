@@ -18,7 +18,7 @@ Sync MCP calls hit ~180s client timeouts (bridge caps sync waits at `125s` via `
 | Daemon lifecycle (esp. Windows main Chrome) | **`gwb daemon status \| start \| stop \| restart`** | Shares one Chrome WebSocket across agents (run from a normal terminal on Windows if agent shells kill children on exit). |
 | Waiting on long Task / DR / Pro High runs (`>2 min`) | **Background CLI: `gwb gemini-wait --session "<k>" --out "<file>" [--download-dir "<dir>"] --notify`** | **0 LLM tokens while waiting.** Adaptive `4s→15s` polling, auto-approve, calm silent reloads, DR Canvas extraction, auto-download `.zip`, auto-spill `>12k` chars, 1 desktop toast, exits to wake the AI. Use `--sessions "k1,k2,..." --wait-mode all\|any --out-dir "<dir>"` for batches. |
 | Download Task `.zip` / generated file cards | **MCP `gemini_web_download` / CLI `gwb gemini-download`** | Per-tab CDP download scoping (never alters personal Chrome downloads). |
-| Pause stuck/runaway turn | **`gwb gemini-stop --session "<k>"`** | Clicks visible Stop (handles DR secondary confirm dialog) without closing tab. |
+| Pause stuck/runaway turn | **`gwb gemini-stop --session "<k>" [--close-tab]`** | Clicks visible Stop (handles DR secondary confirm dialog); add `--close-tab` to close its pooled tab. |
 | Cleanup legacy/idle entries | **`gwb worker-prune` / `gwb sessions --prune-bare [--execute]`** | Cleans idle worker tabs or legacy bare `/app` records safely. |
 | Multiline UTF-8/CJK standalone prompts | **`gwb gemini --prompt-file <path>` / `--prompt -`** | Avoids PowerShell/shell quoting bugs; never write throwaway wrapper scripts. |
 
@@ -40,7 +40,7 @@ Set once in `~/.google-web-bridge/config.json` (`gwb config set orchestrationMod
 
 ## 2. Mode, Model & Concurrency Matrix
 
-*Standard aliases work across all tiers: `pro` (Ultra: `carbon`), `thinking` (Ultra: `neon`), `fast` (Ultra: `hydrogen`), `auto`.*
+*Standard aliases work across all tiers: `pro` (Ultra: `carbon`), `thinking` (Ultra: `neon`), `fast` (Ultra: `hydrogen` / `helium`), `auto`.*
 
 | Goal | Mode | Model | Thinking | Attachments |
 | :--- | :--- | :--- | :--- | :--- |
@@ -54,7 +54,7 @@ Set once in `~/.google-web-bridge/config.json` (`gwb config set orchestrationMod
 - **Global cross-chat guard**: Counts active **Task + DR** tabs across all chats (warns at `taskConcurrencyWarnAt = 3`, blocks at `maxConcurrentTasks = 4`; fails closed on CDP timeout; override once with `allowOverConcurrency: true` / `--allow-over-concurrency`). Brand-new sessions pace `>=50s` apart (`newChatPacingMs`).
 - **Lane budget (`<= 8–12` total)**: 1 solo Task → `3–4` native subagents; `2–3` concurrent Tasks → `<= 2` subagents each; pure DR → `2–3` concurrent (hard cap `<= 4`); mixed Task + DR → `<= 4` total.
 - **Fresh thread by default**: Open a fresh thread (with a compact ground-truth summary) for Round 2+, new `.zip` packs, or threads `>20k–30k` chars. Split/run solo for `>2 MB` or `>100`-file packs. Keep using `mode="task"` (`/app`) rather than `/agent`.
-- **Window modes**: `worker` (default minimized `GWB Worker (Background AI)`) reuses idle pooled tabs; `main` (`gwb config set windowMode main`) uses background tabs (`about:blank#gwb-tab-*`, optional zero-network `extensions/gwb-tab-group/` auto-collapses into leftmost `GWB` group with `autoDiscardable: false`).
+- **Window modes & leases**: `worker` (default minimized `GWB Worker (Background AI)`) reuses idle pooled tabs; `main` (`gwb config set windowMode main`) uses background tabs (`about:blank#gwb-tab-*`, optional zero-network `extensions/gwb-tab-group/` `v1.0.5` drag-safe auto-collapse into leftmost `GWB` group with `autoDiscardable: false`). Per-operation `tab-leases.json` protects live tasks across long waits and blocks daemon hot-upgrades mid-flight. Pin a specific Chrome profile with `gwb config set chromeProfile "<dir|name|email>"` (fail-closed).
 
 ## 3. Core Workflows
 
@@ -74,11 +74,11 @@ Set once in `~/.google-web-bridge/config.json` (`gwb config set orchestrationMod
 - Omit `autoConfirmDeepResearch` only when you want to inspect/edit the plan before calling `gemini_deep_research_confirm`. Canvas report tables extract cleanly as Markdown.
 
 ### C. Google Drive Sync & Safe Apply
-- `gdrive_upload` prefers Antigravity's `gdrive` CLI and falls back to Drive Web. Passing `folderUrl` without `folderPath` uploads **directly into `folderUrl`** (no nested `ai-collab/`). Sync wait is capped at `125s`. Use **`rclone`** for multi-hundred-MB to multi-GB files.
+- `gdrive_upload` supports `channel: "auto" | "rclone" | "cli" | "web"`, defaulting to **`rclone` (`gdrive:` / `GWB_RCLONE_REMOTE`) -> Antigravity `gdrive` CLI -> Drive Web** with secret-file blocking on every channel. Passing `folderUrl` without `folderPath` uploads **directly into `folderUrl`** (no nested `ai-collab/`). Sync wait is capped at `125s`.
 - Always preview with `repo_apply_changes(..., dryRun: true)` first, then apply with `dryRun: false` (automatic backup).
 
 ### D. Google Flow & Flow Music
-- Auto-executes within `maxCredits` (`50` video / `20` music); pass `dryRun: true` (`--dry-run`) to preview/quote only. Never run paid generation in onboarding checks (`gwb doctor --smoke`).
+- Auto-executes within `maxCredits` (`50` video / `20` music); pass `dryRun: true` (`--dry-run`) to preview/quote only. `flow_export_asset` blocks paid 4K/8K upscales by default (`allowPaidUpscale: false`; pass `true` / `--allow-paid` to opt in). Never run paid generation in onboarding checks (`gwb doctor --smoke`).
 
 ## 4. Recovery Matrix (`gwb gemini-wait` Exits)
 

@@ -4,9 +4,10 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { BridgeError, CdpClient } from "../lib/cdp.mjs";
-import { ensureDaemonRunning, stopDaemon } from "../lib/daemon.mjs";
+import { ensureDaemonRunning, getDaemonStatus, stopDaemon } from "../lib/daemon.mjs";
 import { BRIDGE_HOME, randomJitterMs, sleep, withBridgeLock } from "../lib/lock.mjs";
 import { sendDesktopNotification } from "../lib/notify.mjs";
+import { activeGeminiReservations, hasActiveTabLeases, reserveGeminiJob } from "../lib/tab-lease.mjs";
 import {
   clearSurfaceCooldown,
   deleteSession,
@@ -264,8 +265,16 @@ function findSubagentsJs() {
       latestMc.length > 0 &&
       latestMc.length < 400 &&
       /(?:已|正在).{0,16}(?:并行)?(?:派出|派发|启动|委派).{0,24}(?:子代理|子智能体|sub-?agent)[\\s\\S]{0,60}(?:等待|异步|结果|返回|完成)|(?:dispatched|spawned|launched|waiting\\s+for).{0,40}sub-?agent/i.test(latestMc);
+    const hasLatestGenFiles = Boolean(latest && latest.querySelector('generated-file, gem-icon-button.download-icon-button'));
+    const isInterimProgressMc =
+      sawParallelInTurn &&
+      !latestThinkingDone &&
+      !hasLatestGenFiles &&
+      latestMc.length > 0 &&
+      latestMc.length < 240 &&
+      /^(?:正在|已汇总|接下来|随后|现在(?:正在|开始)|I(?:'m| am)\\s+(?:now\\s+)?(?:synthesizing|compiling|packaging|finalizing|verifying|running))[\\s\\S]{0,180}(?:随后|接着|即将|并生成|并打包|交付压缩包|压缩包|盲审|门禁|then\\s+(?:run|compile|package|generate|deliver))/i.test(latestMc);
     const running = rows.some((r) => !r.done) || thinkingActive;
-    const latestIsDispatch = rows.some((r) => r.inLatest) || (sawParallelInTurn && isShortDispatchMc && !latestThinkingDone);
+    const latestIsDispatch = rows.some((r) => r.inLatest) || (sawParallelInTurn && (isShortDispatchMc || isInterimProgressMc) && !latestThinkingDone);
     return {
       count: rows.length,
       sawParallelInTurn,
@@ -318,6 +327,7 @@ export function normalizeGeminiModel(model) {
 export const MODEL_PATTERNS = {
   auto: "/^(?:自动|Auto)(?:\\b|\\s|$)|\\bAuto\\b/i",
   hydrogen: "/4\\s*Hydrogen|\\bHydrogen\\b|日常帮助|^(?:快速|Fast)(?:模式|\\b|\\s|$)|\\bFlash\\b/i",
+  helium: "/4\\s*Helium|\\bHelium\\b/i",
   neon: "/4\\s*Neon|\\bNeon\\b|更深入的分析|^(?:思考|推理)(?!等级)(?:模式|\\b|\\s|$)|\\bThinking\\b(?!\\s*level)/i",
   carbon: "/4\\s*Carbon|\\bCarbon\\b|代码和复杂工作|^(?:Pro)(?:模式|\\b|\\s|$)|\\bPro\\b/i",
 };
@@ -338,6 +348,7 @@ const TOOL_LABELS = {
 
 export const MODEL_TEST_ID_HINTS = {
   hydrogen: ["mode_category_fast"],
+  helium: ["mode_category_helium", "mode_category_fast"],
   neon: ["mode_category_pro", "mode_category_thinking"],
   carbon: ["mode_category_ultra"],
 };
@@ -717,7 +728,20 @@ export const MODEL_ERROR_RESPONSE_PATTERNS = [
   /^(?:Gemini\s*)?(?:can(?:not|'t|’t)|is unable to|isn['’]t able to)\s+answer(?:\s+(?:this|that|your request|this request))?(?:\s+(?:right now|at the moment))?[.,]*(?:\s*please try again(?:\s+later)?[.]*)?$/i,
   /^(?:出了点问题|发生了?(?:未知)?错误|无法生成回复)[。，,.!！]*(?:\s*请稍后(?:重|再)?试[。，,.!！]*)?$/i,
   /^(?:something went wrong|an error occurred)[.,]*(?:\s*please try again(?:\s+later)?[.]*)?$/i,
+  /^(?:我们的)?服务器(?:已达|达到|目前处于)负载上限[。，,.!！]*(?:\s*请稍后(?:重|再)?试[。，,.!！]*)?$/i,
+  /^(?:our )?servers? (?:are|is) (?:currently )?(?:at capacity|overloaded)[.,!]*(?:\s*please try again(?:\s+later)?[.]*)?$/i,
 ];
+
+export const SANDBOX_FILE_SYNC_ERROR_RE =
+  /File sync error:\s*failed to write a file to the sandbox filesystem|failed to sync (?:uploaded )?files? to (?:the )?sandbox/i;
+
+export function isSandboxFileSyncErrorResponse(text = "", { hasGeneratedFiles = false } = {}) {
+  const s = String(text || "").trim();
+  if (!s || hasGeneratedFiles) return false;
+  if (!SANDBOX_FILE_SYNC_ERROR_RE.test(s)) return false;
+  // If Gemini worked around the error and emitted a substantial inline deliverable (e.g. >4000 chars), treat as completed with warning.
+  return s.length < 4000;
+}
 
 export const MODEL_REFUSAL_RESPONSE_PATTERNS = [
   /^(?:抱歉[，,。.!！\s]*)?(?:身为一个|作为一个|作为)(?:大型)?(?:语言模型|人工智能|AI(?:助手|模型)?)/i,
@@ -1185,7 +1209,14 @@ export function waitStatusExitCode(status) {
     return 2;
   }
   if (status === "stalled" || status === "timeout") return 3;
-  if (status === "page_error" || status === "refused_response" || status === "browser_disconnected") return 4;
+  if (
+    status === "page_error" ||
+    status === "refused_response" ||
+    status === "sandbox_file_sync_error" ||
+    status === "browser_disconnected"
+  ) {
+    return 4;
+  }
   return 1;
 }
 
@@ -1244,6 +1275,19 @@ export function buildRecoveryGuide(
         userChoices: [
           "Retry in a fresh chat with thinking='medium'",
           "Shorten or reframe the prompt (or switch between Chinese and English)",
+        ],
+        resumeCommand,
+      };
+    case "sandbox_file_sync_error":
+      return {
+        actionRequired: false,
+        summary: "Gemini Task cloud sandbox failed to mount/sync uploaded attachment(s) (`File sync error`).",
+        suggestedChecks: [
+          "This is an upstream Gemini Task sandbox mount fault (often affecting .zip attachments first).",
+        ],
+        userChoices: [
+          "Retry in a fresh Task session using a flat .txt bundle instead of .zip",
+          "Fall back to inline text output or retry once Google's sandbox recovers",
         ],
         resumeCommand,
       };
@@ -1449,27 +1493,46 @@ function findComposerPickerJsExpr() {
 
 async function waitForGeminiHydrated(cdp, sessionId, timeoutMs = 45000) {
   const expr = `(() => {
+    const href = String(location.href || '');
+    if (/\\/sorry\\//i.test(href) || /accounts\\.google\\.com\\/(?:ServiceLogin|v3\\/signin|InteractiveLogin|AccountChooser)/i.test(href)) {
+      return { hydrated: false, blocked: true };
+    }
     const ed = document.querySelector('rich-textarea [contenteditable="true"], div.ql-editor[contenteditable="true"], [role="textbox"]');
     const picker = ${findComposerPickerJsExpr()};
-    return !!(ed && picker);
+    if (ed && picker) return { hydrated: true, blocked: false };
+    return null;
   })()`;
   const firstBudget = timeoutMs >= 20000 ? Math.floor(timeoutMs / 2) : timeoutMs;
+  let state = null;
   try {
-    await cdp.waitForCondition(sessionId, expr, {
+    state = await cdp.waitForCondition(sessionId, expr, {
       timeoutMs: firstBudget,
       pollMs: 500,
       label: "Gemini Web UI hydration",
     });
   } catch (err) {
+    if (err?.code === "WAIT_TIMEOUT" && typeof cdp.assertNoRecaptchaOrBlock === "function") {
+      await cdp.assertNoRecaptchaOrBlock(sessionId);
+    }
     if (timeoutMs < 20000 || err?.code !== "WAIT_TIMEOUT") throw err;
     // Recover from occasional blank/stalled tab under heavy multi-tab load with one silent reload
     await cdp.call("Page.reload", { ignoreCache: false }, sessionId).catch(() => {});
     await sleep(1500);
-    await cdp.waitForCondition(sessionId, expr, {
-      timeoutMs: Math.max(10000, timeoutMs - firstBudget),
-      pollMs: 500,
-      label: "Gemini Web UI hydration (after reload)",
-    });
+    try {
+      state = await cdp.waitForCondition(sessionId, expr, {
+        timeoutMs: Math.max(10000, timeoutMs - firstBudget),
+        pollMs: 500,
+        label: "Gemini Web UI hydration (after reload)",
+      });
+    } catch (reloadErr) {
+      if (reloadErr?.code === "WAIT_TIMEOUT" && typeof cdp.assertNoRecaptchaOrBlock === "function") {
+        await cdp.assertNoRecaptchaOrBlock(sessionId);
+      }
+      throw reloadErr;
+    }
+  }
+  if (state && typeof state === "object" && state.blocked && typeof cdp.assertNoRecaptchaOrBlock === "function") {
+    await cdp.assertNoRecaptchaOrBlock(sessionId);
   }
   await sleep(randomJitterMs(450, 900));
 }
@@ -1667,11 +1730,12 @@ async function enableGeminiTool(cdp, sessionId, tool) {
   );
   if (!opened?.ok) return opened || { ok: false, reason: "plus/tools button not found" };
 
-  const findItemExpr = (patterns) => `(() => {
+  const findItemExpr = (patterns, { includeDisabled = false } = {}) => `(() => {
     const vis = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
     const targets = ${JSON.stringify(patterns)};
     const cands = [...document.querySelectorAll(${JSON.stringify(itemSel)})].filter((e) => {
-      if (!vis(e) || e.disabled || e.getAttribute('aria-disabled') === 'true') return false;
+      if (!vis(e)) return false;
+      if (!${JSON.stringify(includeDisabled)} && (e.disabled || e.getAttribute('aria-disabled') === 'true')) return false;
       const t = (e.textContent || '').trim().replace(/\\s+/g, ' ');
       return t.length > 0 && t.length < 120 && targets.some((lbl) => t.toLowerCase().includes(lbl.toLowerCase()));
     });
@@ -1691,11 +1755,31 @@ async function enableGeminiTool(cdp, sessionId, tool) {
       .catch(() => {});
   };
 
-  let hitText = await cdp.evalJs(sessionId, `(() => { const el = ${findItemExpr(labels)}; return el ? (el.textContent || '').trim().replace(/\\s+/g, ' ') : null; })()`);
+  let hitText = null;
+  let disabledText = null;
   let viaSubmenu = false;
   let triedSubmenu = false;
 
-  if (!hitText) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt > 0) {
+      await closeOverlay();
+      await sleep(400);
+      const reopened = await cdp.evalJs(
+        sessionId,
+        `(async () => {
+          const plusBtn = document.querySelector('button[aria-label="上传和工具"], button[aria-label*="Upload" i], button[aria-label*="工具"]');
+          if (!plusBtn) return false;
+          plusBtn.click();
+          await new Promise((r) => setTimeout(r, 500));
+          return true;
+        })()`
+      ).catch(() => false);
+      if (!reopened) break;
+    }
+
+    hitText = await cdp.evalJs(sessionId, `(() => { const el = ${findItemExpr(labels)}; return el ? (el.textContent || '').trim().replace(/\\s+/g, ' ') : null; })()`);
+    if (hitText) break;
+
     const moreRect = await cdp.evalJs(
       sessionId,
       `(() => {
@@ -1716,11 +1800,27 @@ async function enableGeminiTool(cdp, sessionId, tool) {
       if (!hitText) {
         await cdp.call("Input.dispatchMouseEvent", { type: "mousePressed", x: moreRect.x, y: moreRect.y, button: "left", clickCount: 1 }, sessionId).catch(() => {});
         await cdp.call("Input.dispatchMouseEvent", { type: "mouseReleased", x: moreRect.x, y: moreRect.y, button: "left", clickCount: 1 }, sessionId).catch(() => {});
-        await sleep(500);
+        await sleep(550);
         hitText = await cdp.evalJs(sessionId, `(() => { const el = ${findItemExpr(labels)}; return el ? (el.textContent || '').trim().replace(/\\s+/g, ' ') : null; })()`);
       }
-      if (hitText) viaSubmenu = true;
+      if (hitText) {
+        viaSubmenu = true;
+        break;
+      }
     }
+
+    disabledText = await cdp
+      .evalJs(
+        sessionId,
+        `(() => {
+          const el = ${findItemExpr(labels, { includeDisabled: true })};
+          if (!el) return null;
+          const isDis = Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true');
+          return isDis ? (el.textContent || '').trim().replace(/\\s+/g, ' ') : null;
+        })()`
+      )
+      .catch(() => null);
+    if (disabledText) break;
   }
 
   if (!hitText) {
@@ -1735,8 +1835,11 @@ async function enableGeminiTool(cdp, sessionId, tool) {
       ok: false,
       tool,
       triedSubmenu,
+      ...(disabledText ? { disabled: true, disabledText } : {}),
       visibleItems,
-      reason: "tool item not found in menu or 更多工具 submenu (e.g. Task mode hides Deep Research/Canvas)",
+      reason: disabledText
+        ? `tool item "${disabledText}" is currently disabled in menu (e.g. quota limit or mode restriction)`
+        : "tool item not found in menu or 更多工具 submenu (e.g. Task mode hides Deep Research/Canvas)",
     };
   }
 
@@ -1799,7 +1902,7 @@ async function attachFilesToGemini(cdp, sessionId, filePaths, { uploadTimeoutMs 
         'input[type="file"]',
       ];
 
-  const up = await cdp.uploadFiles(sessionId, filePaths, selectors);
+  const up = await cdp.uploadFiles(sessionId, filePaths, selectors, { expectedOrigin: new URL(GEMINI_APP_URL).origin });
 
   // Dismiss any open backdrop and wait for a real composer attachment chip (not prompt/sidebar text)
   await cdp.evalJs(
@@ -2687,6 +2790,74 @@ export function resolveNewChatPacingMs(overrideMs = undefined, { env = process.e
   return DEFAULT_NEW_CHAT_PACING_MS;
 }
 
+// Called under the cross-process submission lock. A newly submitted tab can
+// look idle until Gemini mounts the first turn, so also count live reservations.
+async function reserveHeavyLaunch(cdp, { tabKey, sessionKey, url, temporary, kind, allowOverConcurrency }) {
+  const maxJobs = resolveMaxConcurrentTasks();
+  const warnAt = resolveTaskConcurrencyWarnAt();
+  const reservations = await activeGeminiReservations();
+  let active;
+  try {
+    const sessions = await listSessions();
+    const taskSessionKeys = new Set(sessions.filter((s) => s?.mode === "task").map((s) => s.key));
+    const drSessionKeys = new Set(sessions.filter((s) => s?.tool === "deep_research").map((s) => s.key));
+    active = await cdp.countActiveHeavyGeminiJobs({ taskSessionKeys, drSessionKeys });
+    if (!Number.isSafeInteger(active?.count) || active.count < 0) throw new Error("Invalid active job count");
+  } catch (err) {
+    if (maxJobs > 0 && !allowOverConcurrency) {
+      throw new BridgeError("CONCURRENCY_CHECK_FAILED", "Could not verify Gemini job capacity before submission", {
+        reason: err.code,
+      });
+    }
+    active = { count: 0, items: [] };
+  }
+
+  const observed = new Set((active.items || []).map((item) => item.tabKey));
+  const pending = reservations.filter((item) => !observed.has(item.tabKey));
+  const activeTasks = [...(active.items || []), ...pending];
+  const activeTaskCount = (active.taskCount ?? active.count) + pending.filter((item) => item.kind === "task").length;
+  const activeDrCount = (active.drCount ?? 0) + pending.filter((item) => item.kind === "deep_research").length;
+  const activeHeavyCount = active.count + pending.length;
+  const counts = { activeTaskCount, activeDrCount, activeHeavyCount };
+  const breakdown = `${activeTaskCount} Task + ${activeDrCount} Deep Research`;
+  const alreadyRunning = activeTasks.some((item) => item.tabKey === tabKey);
+  if (alreadyRunning || (maxJobs > 0 && activeHeavyCount >= maxJobs && !allowOverConcurrency)) {
+    const concurrencyWarning = alreadyRunning
+      ? "A heavy job already owns this Gemini session."
+      : `Global active heavy-job limit reached (${activeHeavyCount}/${maxJobs}, ${breakdown}).`;
+    return {
+      ok: false,
+      status: "concurrency_limited",
+      temporary: Boolean(temporary),
+      sessionKey: temporary ? null : sessionKey,
+      url,
+      ...counts,
+      maxConcurrentTasks: maxJobs,
+      activeTasks,
+      concurrencyWarning,
+      note: `${concurrencyWarning} Wait for the active job to finish before retrying.`,
+    };
+  }
+
+  const release = await reserveGeminiJob({ tabKey, sessionKey: sessionKey || tabKey.slice("gemini:".length), kind });
+  const concurrencyWarning = warnAt > 0 && activeHeavyCount >= warnAt
+    ? `${activeHeavyCount} heavy job(s) are already active (${breakdown}).`
+    : null;
+  return { release, ...counts, concurrencyWarning };
+}
+
+async function withGeminiSubmitLock(action, queueDeadline, submit) {
+  while (true) {
+    const result = await withBridgeLock("chrome-bridge", { surface: "gemini-web", action }, submit);
+    if (result?.status !== "concurrency_limited") return result;
+    const remaining = queueDeadline - Date.now();
+    if (remaining <= 0) return result;
+    // Keep the lock available for jobs that need to poll, stop or confirm.
+    await sleep(Math.min(1500, remaining));
+    if (Date.now() >= queueDeadline) return result;
+  }
+}
+
 export async function runGeminiWeb({
   prompt,
   sessionKey = null,
@@ -2784,66 +2955,13 @@ export async function runGeminiWeb({
     }
   }
 
-  // Global cross-chat heavy-job concurrency guard (counts active Carbon Tasks + active Deep Researches
-  // because both draw from the same 5h rolling compute quota and account orchestration queue).
-  const isHeavyJobLaunch = isNewSessionLaunch && (mode === "task" || tool === "deep_research");
+  const promptHash = crypto.createHash("sha256").update(prompt).digest("hex").slice(0, 16);
+  let initialMinResponses = 0;
+  let releaseHeavySlot = null;
   let concurrencyWarning = null;
   let activeTaskCount = null;
   let activeDrCount = null;
   let activeHeavyCount = null;
-  if (isHeavyJobLaunch) {
-    const probeCdp = await CdpClient.acquire().catch(() => null);
-    if (probeCdp) {
-      try {
-        const hasHeavy = typeof probeCdp.countActiveHeavyGeminiJobs === "function";
-        const hasTask = typeof probeCdp.countActiveGeminiTasks === "function";
-        if (hasHeavy || hasTask) {
-          const allSessions = await listSessions().catch(() => []);
-          const taskSessionKeys = new Set(
-            allSessions.filter((s) => s?.mode === "task" && s?.key).map((s) => s.key)
-          );
-          const drSessionKeys = new Set(
-            allSessions.filter((s) => s?.tool === "deep_research" && s?.key).map((s) => s.key)
-          );
-          const active = hasHeavy
-            ? await probeCdp.countActiveHeavyGeminiJobs({ excludeTabKey: tabKey, taskSessionKeys, drSessionKeys }).catch(() => null)
-            : await probeCdp.countActiveGeminiTasks({ excludeTabKey: tabKey, taskSessionKeys }).catch(() => null);
-          if (active && typeof active.count === "number") {
-            activeHeavyCount = active.count;
-            activeTaskCount = Number(active.taskCount ?? active.count) || 0;
-            activeDrCount = Number(active.drCount ?? 0) || 0;
-            const maxJobs = resolveMaxConcurrentTasks();
-            const warnAt = resolveTaskConcurrencyWarnAt();
-            const unknownCount = Number(active.unknownCount || 0) || 0;
-            const breakdown = `${activeTaskCount} Task + ${activeDrCount} Deep Research${unknownCount > 0 ? ` (${unknownCount} probe-timeout counted conservatively)` : ""}`;
-            if (maxJobs > 0 && active.count >= maxJobs && !allowOverConcurrency) {
-              const activeList = active.items.map((it) => `${it.sessionKey}(${it.kind === "deep_research" ? "DR" : "Task"})`).join(", ");
-              return {
-                ok: false,
-                status: "concurrency_limited",
-                temporary: Boolean(temporary),
-                sessionKey: temporary ? null : sessionKey,
-                url: preTargetUrl,
-                activeTaskCount,
-                activeDrCount,
-                activeHeavyCount,
-                maxConcurrentTasks: maxJobs,
-                activeTasks: active.items,
-                concurrencyWarning: `Global active heavy-job limit reached (${active.count}/${maxJobs}: ${breakdown}): ${activeList}`,
-                note: `Blocked new ${tool === "deep_research" ? "Deep Research" : "Task"} launch because ${active.count} heavy job(s) are already running across conversations (${breakdown}, limit=${maxJobs}: ${activeList}). Both share the same 5h compute pool. Wait for one to finish, pass allowOverConcurrency=true to override once, or run \`gwb config set maxConcurrentTasks <n>\` (0 disables cap).`,
-              };
-            }
-            if (warnAt > 0 && active.count >= warnAt) {
-              const activeList = active.items.map((it) => `${it.sessionKey}(${it.kind === "deep_research" ? "DR" : "Task"})`).join(", ");
-              concurrencyWarning = `${active.count} active heavy job(s) are already running across conversations (${breakdown}: ${activeList}). Recommended: 1 Task with 3–4 subagents, OR 2–3 Tasks with <=2 subagents each, and Task + DR <= 4.`;
-            }
-          }
-        }
-      } finally {
-        await probeCdp.release().catch(() => {});
-      }
-    }
-  }
 
   // Pace brand-new Gemini Web sessions (>=50s + 0-5s jitter by default) outside chrome-bridge lock
   // so concurrent launches stagger cleanly without triggering Google /sorry/ IP reCAPTCHA or capping total concurrency.
@@ -2874,10 +2992,29 @@ export async function runGeminiWeb({
     let preSubmitRateLimit = null;
     for (let attempt = 0; attempt < 2; attempt++) {
       preSubmitRateLimit = null;
-      await withBridgeLock("chrome-bridge", { surface: "gemini-web", action: `submit-${mode}${temporary ? "-temp" : ""}` }, async () => {
+      const action = `submit-${mode}${temporary ? "-temp" : ""}`;
+      const queueDeadline = wait ? Date.now() + computeRemainingWaitMs(timeoutMs, deadlineAtMs) : 0;
+      const blocked = await withGeminiSubmitLock(action, queueDeadline, async () => {
         existingSession = !newChat && !temporary && sessionKey ? await getSession(sessionKey) : null;
         targetUrl = !newChat && !temporary ? (conversationUrl || existingSession?.url || GEMINI_APP_URL) : GEMINI_APP_URL;
         isContinuing = targetUrl !== GEMINI_APP_URL && GEMINI_THREAD_URL_RE.test(targetUrl);
+
+        if (!isContinuing && (mode === "task" || tool === "deep_research")) {
+          const capacity = await reserveHeavyLaunch(cdp, {
+            tabKey,
+            sessionKey,
+            url: targetUrl,
+            temporary,
+            kind: mode === "task" ? "task" : "deep_research",
+            allowOverConcurrency,
+          });
+          if (capacity.status === "concurrency_limited") return capacity;
+          releaseHeavySlot = capacity.release;
+          activeTaskCount = capacity.activeTaskCount;
+          activeDrCount = capacity.activeDrCount;
+          activeHeavyCount = capacity.activeHeavyCount;
+          concurrencyWarning = capacity.concurrencyWarning;
+        }
 
         const worker = await cdp.openWorkerTab(targetUrl, {
           tabKey,
@@ -2973,6 +3110,25 @@ export async function runGeminiWeb({
           };
           return;
         }
+        // Publish session metadata before another submission can probe the tab.
+        initialMinResponses = (Number(beforeCount) || 0) + 1;
+        if (sessionKey && !temporary) {
+          await upsertSession(sessionKey, {
+            surface: "gemini-web",
+            url: targetUrl,
+            urlPending: !GEMINI_THREAD_URL_RE.test(targetUrl),
+            targetId,
+            mode,
+            model: effectiveModel,
+            thinking: mode === "task" ? null : thinking,
+            tool,
+            lastRespCount: Number(beforeCount) || 0,
+            expectedMinResponses: initialMinResponses,
+            lastPromptHash: promptHash,
+            lastPromptPreview: prompt.slice(0, 160),
+            updatedBy: agent,
+          }).catch(() => {});
+        }
         await recordSurfaceAction("gemini-web");
         if (!isContinuing) {
           await recordSurfaceAction("gemini-web-new");
@@ -2980,7 +3136,10 @@ export async function runGeminiWeb({
         await clearSurfaceCooldown(tool === "deep_research" ? "gemini-web-dr" : "gemini-web").catch(() => {});
       });
 
+      if (blocked) return blocked;
       if (!preSubmitRateLimit) break;
+      await releaseHeavySlot?.();
+      releaseHeavySlot = null;
 
       const resetInfo = parseRateLimitResetTime(preSubmitRateLimit.banner);
       const scope = isDeepResearchRateLimitBanner(preSubmitRateLimit.banner) ? "gemini-web-dr" : "gemini-web";
@@ -3031,28 +3190,6 @@ export async function runGeminiWeb({
       };
     }
 
-    const promptHash = crypto.createHash("sha256").update(prompt).digest("hex").slice(0, 16);
-    const initialMinResponses = (Number(beforeCount) || 0) + 1;
-    // Persist sessionKey immediately after submit (and again as soon as /app/<id> is assigned)
-    // so an external MCP timeout or client cancel NEVER leaves sessionKey missing from sessions.json.
-    if (sessionKey && !temporary) {
-      await upsertSession(sessionKey, {
-        surface: "gemini-web",
-        url: targetUrl,
-        urlPending: !GEMINI_THREAD_URL_RE.test(targetUrl),
-        targetId,
-        mode,
-        model: effectiveModel,
-        thinking: mode === "task" ? null : thinking,
-        tool,
-        lastRespCount: Number(beforeCount) || 0,
-        expectedMinResponses: initialMinResponses,
-        lastPromptHash: promptHash,
-        lastPromptPreview: prompt.slice(0, 160),
-        updatedBy: agent,
-      }).catch(() => {});
-    }
-
     const onUrlAssigned =
       sessionKey && !temporary
         ? async (assignedUrl, respCount) => {
@@ -3082,6 +3219,7 @@ export async function runGeminiWeb({
       timeoutMs: initialWaitTimeoutMs > 0 ? initialWaitTimeoutMs : 15000,
       autoApprove,
       sessionKey: temporary ? null : sessionKey,
+      ...(shouldAutoConfirmDr ? { silentReloadEmptyMs: 45000, maxSilentReloads: 3 } : {}),
     });
     if (budgetExhaustedBeforeWait && runRes.status === "submitted") {
       runRes = {
@@ -3253,7 +3391,11 @@ export async function runGeminiWeb({
         else await cdp.closeTab(targetId);
       }).catch(() => {});
     }
-    await cdp.release();
+    try {
+      await releaseHeavySlot?.();
+    } finally {
+      await cdp.release();
+    }
   }
 }
 
@@ -3650,7 +3792,10 @@ export async function reloadGeminiTab({ sessionKey = null, conversationUrl = nul
       });
       const { sessionId } = worker;
       await cdp.call("Page.reload", { ignoreCache: false }, sessionId);
-      await waitForGeminiHydrated(cdp, sessionId, 45000).catch(() => {});
+      await waitForGeminiHydrated(cdp, sessionId, 45000).catch((err) => {
+        if (err?.code === "BLOCKED_RECAPTCHA" || err?.code === "AUTH_EXPIRED") throw err;
+      });
+      await cdp.assertNoRecaptchaOrBlock(sessionId);
       if (/\/app\/[A-Za-z0-9_-]+/.test(url)) {
         await cdp
           .waitForCondition(
@@ -3693,7 +3838,7 @@ export function confirmCancelDeepResearchJsExpr() {
 /**
  * Click the visible Stop / 停止 button on an active Gemini conversation to pause a stalled generation safely.
  */
-export async function stopGeminiGeneration({ sessionKey = null, conversationUrl = null } = {}) {
+export async function stopGeminiGeneration({ sessionKey = null, conversationUrl = null, closeTab = false } = {}) {
   const existing = sessionKey ? await getSession(sessionKey) : null;
   const url = conversationUrl || existing?.url;
   if (!url) throw new BridgeError("INVALID_ARGUMENT", "Provide conversationUrl or a saved sessionKey");
@@ -3706,7 +3851,7 @@ export async function stopGeminiGeneration({ sessionKey = null, conversationUrl 
         tabKey,
         reuseIfUrlStartsWith: url.split("?")[0],
       });
-      const { sessionId } = worker;
+      const { sessionId, targetId } = worker;
       if (!worker.alreadyThere) {
         await waitForGeminiHydrated(cdp, sessionId, 30000).catch(() => {});
       }
@@ -3738,7 +3883,16 @@ export async function stopGeminiGeneration({ sessionKey = null, conversationUrl 
           .catch(() => {});
         await sleep(500);
       }
-      return { ok: true, ...clickRes, ...(confirmedCancelResearch ? { confirmedCancelResearch: true } : {}) };
+      let tabClosed = false;
+      if (closeTab && targetId) {
+        tabClosed = await cdp.closeWorkerTab(targetId).catch(() => false);
+      }
+      return {
+        ok: true,
+        ...clickRes,
+        ...(confirmedCancelResearch ? { confirmedCancelResearch: true } : {}),
+        ...(closeTab ? { tabClosed } : {}),
+      };
     });
   } finally {
     await cdp.release();
@@ -3756,7 +3910,7 @@ export async function downloadGeminiArtifacts({
   outDir = null,
   fileName = null,
   latestTurnOnly = false,
-  timeoutMs = 120000,
+  timeoutMs = 180000,
 } = {}) {
   const existing = sessionKey ? await getSession(sessionKey) : null;
   const url = conversationUrl || existing?.url;
@@ -3945,28 +4099,50 @@ export async function waitForGeminiSession({
   maxConsecutiveErrors = 5,
   stableTicksRequired = 3,
   autoApprove = undefined,
+  autoConfirmDeepResearch = false,
   maxAutoApprovals = 30,
   outFile = null,
   downloadDir = null,
   autoOutThresholdChars = 12000,
   previewChars = 2000,
   notify = false,
+  closeTabOnComplete = true,
   signal = null,
   onProgress = null,
   deps = {},
 } = {}) {
   const pollFn = deps.pollFn || pollGeminiSession;
   const confirmFn = deps.confirmFn || confirmGeminiTaskCard;
+  const confirmDrFn = deps.confirmDrFn || (!deps.pollFn ? confirmDeepResearchPlan : null);
   const stopFn = deps.stopFn || (!deps.pollFn ? stopGeminiGeneration : null);
   const retryFn = deps.retryFn || (!deps.pollFn ? retryGeminiGeneration : null);
   const reloadFn = deps.reloadFn || (!deps.pollFn ? reloadGeminiTab : null);
   const downloadFn = deps.downloadFn || (!deps.pollFn ? downloadGeminiArtifacts : null);
+  const closeTabFn =
+    deps.closeTabFn ||
+    (!deps.pollFn && !deps.skipPersist && sessionKey
+      ? async () => {
+          const c = holdCdp && !holdCdp.closed ? holdCdp : await CdpClient.acquire().catch(() => null);
+          if (!c) return false;
+          try {
+            return await c.closeWorkerTabByKey(`gemini:${sessionKey}`).catch(() => false);
+          } finally {
+            if (c !== holdCdp) await c.release().catch(() => {});
+          }
+        }
+      : null);
   const restartDaemonFn =
     deps.restartDaemonFn ||
     (!deps.pollFn && !deps.skipPersist
       ? async () => {
+          // Never tear down a healthy daemon with a live Chrome 144+ upstream WS or active sibling tasks;
+          // doing so re-triggers Chrome's "Allow remote debugging?" modal popup and steals focus.
+          const st = await getDaemonStatus().catch(() => null);
+          if (st?.running && (st?.upstreamConnected || Number(st?.clientCount || 0) > 1 || (await hasActiveTabLeases()))) {
+            return;
+          }
           await stopDaemon().catch(() => {});
-          await ensureDaemonRunning().catch(() => {});
+          await ensureDaemonRunning({ autoUpgrade: false }).catch(() => {});
         }
       : null);
   const sleepFn = deps.sleepFn || sleep;
@@ -3980,7 +4156,7 @@ export async function waitForGeminiSession({
       resolvedMinResp = Number(saved.expectedMinResponses);
     }
   }
-  const minResp = Math.max(1, Number(resolvedMinResp) || 1);
+  let minResp = Math.max(1, Number(resolvedMinResp) || 1);
   const stableTarget = Math.max(1, Number(stableTicksRequired) || 3);
   const maxErrs = Math.max(1, Number(maxConsecutiveErrors) || 5);
   const maxPageRetries = Math.max(0, Number(maxPageErrorRetries) ?? 1);
@@ -4020,7 +4196,9 @@ export async function waitForGeminiSession({
   const lastClickAtByFp = new Map();
   let lastActivityAt = startMs;
   let lastActivityHash = null;
+  let lastStructuralSig = null;
   let lastProgressSig = null;
+  let autoConfirmedDr = false;
   let lastText = "";
   let lastLen = -1;
   let stableTicks = 0;
@@ -4053,12 +4231,37 @@ export async function waitForGeminiSession({
       nowFn,
     });
     const { savedOutFile, autoSavedOutFile, responsePreview, responseTruncated: truncated } = spill;
+    let generatedFiles = Array.isArray(lastSnap?.generatedFiles) ? lastSnap.generatedFiles : [];
+    let hasLatestTurnFiles = generatedFiles.some((f) => f.inLatestTurn || f.hasTurnAncestor === false);
+    // Generated file cards can finish mounting 1-2s after the final text token settles; re-poll once if text mentions artifacts.
+    if (
+      status === "completed" &&
+      downloadDir &&
+      !hasLatestTurnFiles &&
+      !deps.pollFn &&
+      /\.(?:zip|docx|pdf|csv|xlsx|json|tar\.gz)\b/i.test(fullText)
+    ) {
+      await sleepAbortable(2000, signal, sleepFn);
+      const freshSnap = await pollFn({ sessionKey, conversationUrl: url, autoApprove: false }).catch(() => null);
+      if (freshSnap && Array.isArray(freshSnap.generatedFiles) && freshSnap.generatedFiles.length > 0) {
+        lastSnap = freshSnap;
+        generatedFiles = freshSnap.generatedFiles;
+        hasLatestTurnFiles = generatedFiles.some((f) => f.inLatestTurn || f.hasTurnAncestor === false);
+      }
+    }
+    const sandboxSyncErrorDetected = SANDBOX_FILE_SYNC_ERROR_RE.test(fullText);
+    if (status === "completed" && isSandboxFileSyncErrorResponse(fullText, { hasGeneratedFiles: hasLatestTurnFiles })) {
+      status = "sandbox_file_sync_error";
+      extra = {
+        ...extra,
+        requiresUserAction: false,
+        note: extra.note || "Gemini Task cloud sandbox returned a File sync error and produced no artifact.",
+      };
+    }
     const exitCode = waitStatusExitCode(status);
     const ok = exitCode === 0;
     const rlBanner = extra.rateLimitBanner || lastSnap?.rateLimitBanner || null;
     const rlReset = rlBanner ? parseRateLimitResetTime(rlBanner, new Date(nowFn())) : null;
-    const generatedFiles = Array.isArray(lastSnap?.generatedFiles) ? lastSnap.generatedFiles : [];
-    const hasLatestTurnFiles = generatedFiles.some((f) => f.inLatestTurn || f.hasTurnAncestor === false);
     let downloadedFiles = [];
     let downloadError = null;
     if (status === "completed" && downloadDir && hasLatestTurnFiles && typeof downloadFn === "function") {
@@ -4076,6 +4279,15 @@ export async function waitForGeminiSession({
       } catch (err) {
         downloadError = err?.message || String(err);
       }
+    }
+    let tabClosed = false;
+    if (
+      closeTabOnComplete &&
+      status === "completed" &&
+      !downloadError &&
+      typeof closeTabFn === "function"
+    ) {
+      tabClosed = Boolean(await closeTabFn().catch(() => false));
     }
     const recovery = buildRecoveryGuide(status, {
       sessionKey,
@@ -4143,6 +4355,8 @@ export async function waitForGeminiSession({
       confirmationSnippet: extra.confirmationCards?.[0]?.snippet || null,
       autoApprovedCards,
       autoStopped: Boolean(extra.autoStopped),
+      ...(tabClosed ? { tabClosed: true } : {}),
+      ...(sandboxSyncErrorDetected ? { sandboxFileSyncError: true } : {}),
       ...(extra.drStuck ? { drStuck: true, drChartPhase: Boolean(extra.drChartPhase) } : {}),
       ...(extra.requiresUserAction !== undefined ? { requiresUserAction: Boolean(extra.requiresUserAction) } : {}),
       ...(extra.retryHint ? { retryHint: extra.retryHint } : {}),
@@ -4246,6 +4460,8 @@ export async function waitForGeminiSession({
       daemonRestartAttempted = false;
       lastSnap = snap;
       const now = nowFn();
+      const subSigNow = (snap.subagents?.rows || []).map((r) => `${r.done ? 1 : 0}:${r.text}`).join(";");
+      const structuralSig = `${snap.respCount || 0}|${snap.turnStatus || ""}|${snap.planStep || ""}|${Number(snap.responseChars) || 0}|${snap.subagents?.running ? 1 : 0}|${subSigNow}|${Array.isArray(snap.generatedFiles) ? snap.generatedFiles.length : 0}|${snap.hasDeepResearchPlanConfirm ? 1 : 0}|${snap.isDeepResearchActive ? 1 : 0}`;
       const actHash =
         snap.activityHash ||
         hashFingerprint(
@@ -4253,11 +4469,23 @@ export async function waitForGeminiSession({
         );
       let activityChanged = false;
       if (ignoreNextActivityChange) {
-        // Re-baseline after Page.reload() because collapsed panels/thought pills shift rawLen/rawTail on hydration.
+        // Re-baseline cosmetic rawLen/rawTail after Page.reload(), BUT never swallow genuine
+        // structural progress revealed by the reload (e.g. new respCount, responseChars, planStep,
+        // or running subagents appearing after a background-tab SSE freeze).
         ignoreNextActivityChange = false;
         lastActivityHash = actHash;
+        if (lastStructuralSig !== null && structuralSig !== lastStructuralSig) {
+          activityChanged = true;
+          lastActivityAt = now;
+          lastEarlyReloadAt = null;
+          if (stallReloadedAt !== null) {
+            stallReloadedAt = null;
+          }
+        }
+        lastStructuralSig = structuralSig;
       } else {
         activityChanged = lastActivityHash === null || actHash !== lastActivityHash;
+        lastStructuralSig = structuralSig;
         if (activityChanged) {
           lastActivityHash = actHash;
           lastActivityAt = now;
@@ -4334,6 +4562,9 @@ export async function waitForGeminiSession({
       const isGenerating = Boolean(snap.isStreaming);
       const respLen = Number(snap.responseChars) || 0;
       const respText = String(snap.responseText || "");
+      const drActive = Boolean(
+        snap.isDeepResearchActive || isDeepResearchActiveText(respText) || isDeepResearchActiveText(snap.activitySnippet || "")
+      );
       const curRespHash = hashFingerprint(`${respLen}:${respText.slice(0, 256)}:${respText.slice(-256)}`);
       if (baselineRespHash === null) {
         baselineRespHash = curRespHash;
@@ -4444,6 +4675,11 @@ export async function waitForGeminiSession({
       if (subagents.running) {
         subagentDispatchDoneSince = null;
         stableTicks = 0;
+      } else if (drActive) {
+        // Never falsely finalize or close a tab while Deep Research is still researching/charting
+        // even if Gemini temporarily hides the Stop button after a reconnect/reload.
+        subagentDispatchDoneSince = null;
+        stableTicks = 0;
       } else if (hasNewResp && !isGenerating && subagents.latestIsDispatch) {
         if (subagentDispatchDoneSince === null) subagentDispatchDoneSince = now;
         if (now - subagentDispatchDoneSince < 120000) {
@@ -4467,6 +4703,31 @@ export async function waitForGeminiSession({
             lastText = respText;
           }
           if (stableTicks >= stableTarget) {
+            if (snap.hasDeepResearchPlanConfirm && autoConfirmDeepResearch && !autoConfirmedDr && typeof confirmDrFn === "function") {
+              const drRes = await confirmDrFn({
+                sessionKey,
+                conversationUrl: snap.url || conversationUrl,
+                wait: false,
+              }).catch(() => null);
+              if (drRes?.ok) {
+                autoConfirmedDr = true;
+                minResp = Math.max(minResp, Number(drRes.minResponses) || (Number(snap.respCount) || 1) + 1);
+                stableTicks = 0;
+                lastActivityAt = nowFn();
+                stallReloadedAt = null;
+                lastEarlyReloadAt = null;
+                currentInterval = minInterval;
+                if (typeof onProgress === "function") {
+                  onProgress({
+                    elapsedSec: Math.round((nowFn() - startMs) / 1000),
+                    state: "deep_research_auto_confirmed",
+                    respCount: snap.respCount || 0,
+                  });
+                }
+                await sleepAbortable(minInterval, signal, sleepFn);
+                continue;
+              }
+            }
             return finalize(snap.hasDeepResearchPlanConfirm ? "deep_research_plan_ready" : "completed", {
               responseText: respText,
             });
@@ -4480,9 +4741,6 @@ export async function waitForGeminiSession({
         }
       }
 
-      const drActive = Boolean(
-        snap.isDeepResearchActive || isDeepResearchActiveText(respText) || isDeepResearchActiveText(snap.activitySnippet || "")
-      );
       const subagentsRunning = Boolean(subagents?.running);
       const silentElapsedSinceReload = now - Math.max(lastActivityAt, lastEarlyReloadAt || 0);
       const effectiveEarlyReloadLimit =
@@ -4514,10 +4772,26 @@ export async function waitForGeminiSession({
         (drActive || effectiveStallLimit <= 0 || now - lastActivityAt < effectiveStallLimit);
 
       if (shouldEarlyReload) {
+        let reloadErr = null;
         const reloadRes = await reloadFn({
           sessionKey,
           conversationUrl: snap.url || conversationUrl,
-        }).catch(() => null);
+        }).catch((e) => {
+          reloadErr = e;
+          return null;
+        });
+        if (reloadErr?.code === "BLOCKED_RECAPTCHA") {
+          return finalize("blocked_recaptcha", {
+            errorCode: reloadErr.code,
+            note: reloadErr.message || "Anti-bot / reCAPTCHA verification detected after reload; paused immediately.",
+          });
+        }
+        if (reloadErr?.code === "AUTH_EXPIRED") {
+          return finalize("auth_expired", {
+            errorCode: reloadErr.code,
+            note: reloadErr.message || "Google sign-in session expired after reload; please log in inside Chrome.",
+          });
+        }
         if (reloadRes?.reloaded) {
           stallReloadAttempts++;
           lastEarlyReloadAt = nowFn();
@@ -4577,10 +4851,26 @@ export async function waitForGeminiSession({
 
       if (stallWaitExceeded) {
         if (stallReloadedAt === null && stallReloadAttempts < maxStallReloads && typeof reloadFn === "function") {
+          let reloadErr = null;
           const reloadRes = await reloadFn({
             sessionKey,
             conversationUrl: snap.url || conversationUrl,
-          }).catch(() => null);
+          }).catch((e) => {
+            reloadErr = e;
+            return null;
+          });
+          if (reloadErr?.code === "BLOCKED_RECAPTCHA") {
+            return finalize("blocked_recaptcha", {
+              errorCode: reloadErr.code,
+              note: reloadErr.message || "Anti-bot / reCAPTCHA verification detected after reload; paused immediately.",
+            });
+          }
+          if (reloadErr?.code === "AUTH_EXPIRED") {
+            return finalize("auth_expired", {
+              errorCode: reloadErr.code,
+              note: reloadErr.message || "Google sign-in session expired after reload; please log in inside Chrome.",
+            });
+          }
           if (reloadRes?.reloaded) {
             stallReloadAttempts++;
             stallReloadedAt = nowFn();

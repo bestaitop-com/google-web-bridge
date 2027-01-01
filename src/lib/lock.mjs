@@ -3,7 +3,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-export const BRIDGE_HOME = path.join(os.homedir(), ".google-web-bridge");
+export const BRIDGE_HOME = process.env.GWB_HOME || path.join(os.homedir(), ".google-web-bridge");
 const LOCK_DIR = path.join(BRIDGE_HOME, "locks");
 
 export function sleep(ms) {

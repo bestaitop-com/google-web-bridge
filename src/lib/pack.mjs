@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import zlib from "node:zlib";
+import { extractDriveId } from "../drivers/gdrive-web.mjs";
 import {
   SECRET_FILENAME_PATTERNS,
   assertSafeCmdArgs,
@@ -544,18 +545,25 @@ export async function packRepository({
   if (syncToGdrive) {
     const syncFiles = [zipPath, ...txtShards.map((s) => s.path)].filter(Boolean);
     const destFolder = gdriveFolder || `ai-collab/${slug}`;
-    gdriveSync = await syncPackedFilesToGdrive(syncFiles, destFolder);
-    if (!gdriveSync?.ok) {
-      // Automatic fallback to authenticated Chrome Drive Web inside ghost worker window (bypasses gdrive CLI 502 tunnel issues)
-      const { uploadFilesToDriveWeb } = await import("../drivers/gdrive-web.mjs");
-      const webRes = await uploadFilesToDriveWeb({ files: syncFiles, folderPath: destFolder }).catch((e) => ({
-        ok: false,
-        channel: "drive-web",
-        error: e?.message || String(e),
-      }));
-      gdriveSync = webRes?.ok
-        ? { ...webRes, cliFallbackError: gdriveSync?.error || null }
-        : { ok: false, cliError: gdriveSync?.error || null, webError: webRes?.error || null };
+    const { uploadFilesViaRclone } = await import("../drivers/rclone-gdrive.mjs");
+    gdriveSync = await uploadFilesViaRclone({ files: syncFiles, folderPath: destFolder });
+    if (!gdriveSync?.ok && gdriveSync?.code !== "SECRET_FILE_BLOCKED" && gdriveSync?.code !== "INVALID_ARGUMENT") {
+      const rcloneErr = gdriveSync?.error || null;
+      const cliRes = await syncPackedFilesToGdrive(syncFiles, destFolder);
+      if (cliRes?.ok) {
+        gdriveSync = { ...cliRes, channel: "gdrive-cli", rcloneFallbackError: rcloneErr };
+      } else {
+        // Final fallback to authenticated Chrome Drive Web inside ghost worker window
+        const { uploadFilesToDriveWeb } = await import("../drivers/gdrive-web.mjs");
+        const webRes = await uploadFilesToDriveWeb({ files: syncFiles, folderPath: destFolder }).catch((e) => ({
+          ok: false,
+          channel: "drive-web",
+          error: e?.message || String(e),
+        }));
+        gdriveSync = webRes?.ok
+          ? { ...webRes, rcloneFallbackError: rcloneErr, cliFallbackError: cliRes?.error || null }
+          : { ok: false, rcloneError: rcloneErr, cliError: cliRes?.error || null, webError: webRes?.error || null };
+      }
     }
   }
 
@@ -619,11 +627,12 @@ export function resolveGdriveInvocation(bin, args, { platform = process.platform
   };
 }
 
-async function runGdrive(args) {
+async function runGdrive(args, { timeoutMs = 45000 } = {}) {
   const bin = findGdriveCli();
   const inv = resolveGdriveInvocation(bin, args);
   return execFileAsync(inv.command, inv.args, {
     env: inv.env,
+    timeout: Math.max(5000, Number(timeoutMs) || 45000),
     maxBuffer: 10 * 1024 * 1024,
     windowsHide: true,
   });
@@ -640,10 +649,32 @@ function parseGdriveFirstId(stdout) {
   }
 }
 
-export async function syncPackedFilesToGdrive(filePaths, folderPath) {
+export async function syncPackedFilesToGdrive(
+  filePaths,
+  folderPath,
+  { folderUrl = null, folderId = null, timeoutMs = 120000, deadlineAtMs = null, deps = {} } = {}
+) {
   const results = [];
+  const execGdrive = deps.runCmd || ((args, opts) => runGdrive(args, opts));
+  const stepBudget = (capMs = 45000) => {
+    const requested = Math.max(5000, Number(timeoutMs) || 120000);
+    const remaining = deadlineAtMs ? Math.max(5000, deadlineAtMs - Date.now()) : requested;
+    return Math.min(capMs, requested, remaining);
+  };
   try {
-    const safeFolderPath = validateDriveFolderPath(folderPath);
+    const extracted = folderUrl ? extractDriveId(folderUrl) : { id: null };
+    if (folderUrl && !extracted.id) {
+      const err = new Error(`Could not extract Drive folder ID from URL: ${folderUrl}`);
+      err.code = "INVALID_ARGUMENT";
+      throw err;
+    }
+    const rootFolderId = folderId || extracted.id || null;
+    const rawFolderPath = folderPath === undefined || folderPath === null ? "" : String(folderPath).trim();
+    const safeFolderPath = rawFolderPath
+      ? validateDriveFolderPath(rawFolderPath)
+      : rootFolderId
+        ? ""
+        : validateDriveFolderPath(folderPath);
     const absFiles = [];
     for (const rawFp of filePaths || []) {
       const abs = path.resolve(String(rawFp || ""));
@@ -660,18 +691,18 @@ export async function syncPackedFilesToGdrive(filePaths, folderPath) {
       absFiles.push(abs);
     }
 
-    // Ensure nested folders exist step by step (`ai-collab` -> `slug`) using Antigravity `gdrive` plugin CLI namespaces (`readonly` / `mutate`)
-    const parts = safeFolderPath.split("/").filter(Boolean);
-    let parentId = null;
+    // Ensure nested folders exist step by step (`ai-collab` -> `slug`) starting at rootFolderId (if given) or My Drive.
+    const parts = safeFolderPath ? safeFolderPath.split("/").filter(Boolean) : [];
+    let parentId = rootFolderId;
     for (const name of parts) {
       const searchArgs = ["readonly", "search", "--name-exact", name, "--type", "folder", "--json"];
       if (parentId) searchArgs.push("--parent-id", parentId);
-      const { stdout } = await runGdrive(searchArgs).catch(() => ({ stdout: "" }));
+      const { stdout } = await execGdrive(searchArgs, { timeoutMs: stepBudget(20000) }).catch(() => ({ stdout: "" }));
       let foundId = parseGdriveFirstId(stdout);
       if (!foundId) {
         const mkArgs = ["mutate", "mkdir", name, "--json"];
         if (parentId) mkArgs.push("--parent", parentId);
-        const mk = await runGdrive(mkArgs);
+        const mk = await execGdrive(mkArgs, { timeoutMs: stepBudget(25000) });
         foundId = parseGdriveFirstId(mk.stdout);
       }
       parentId = foundId;
@@ -681,34 +712,40 @@ export async function syncPackedFilesToGdrive(filePaths, folderPath) {
       const base = path.basename(fp);
       let existingId = null;
       if (parentId) {
-        const findRes = await runGdrive([
-          "readonly",
-          "search",
-          "--name-exact",
-          base,
-          "--parent-id",
-          parentId,
-          "--json",
-        ]).catch(() => ({ stdout: "" }));
+        const findRes = await execGdrive(
+          ["readonly", "search", "--name-exact", base, "--parent-id", parentId, "--json"],
+          { timeoutMs: stepBudget(20000) }
+        ).catch(() => ({ stdout: "" }));
         existingId = parseGdriveFirstId(findRes.stdout);
       }
 
       if (existingId) {
-        const { stdout } = await runGdrive(["mutate", "update", existingId, fp, "--json"]);
+        const { stdout } = await execGdrive(["mutate", "update", existingId, fp, "--json"], {
+          timeoutMs: stepBudget(60000),
+        });
         results.push({ file: base, action: "updated", fileId: existingId, ok: true, output: stdout.trim().slice(0, 400) });
       } else {
         const upArgs = ["mutate", "upload", fp, "--json"];
         if (parentId) upArgs.push("--parent", parentId);
-        const { stdout } = await runGdrive(upArgs);
+        const { stdout } = await execGdrive(upArgs, { timeoutMs: stepBudget(60000) });
         results.push({ file: base, action: "uploaded", fileId: parseGdriveFirstId(stdout), ok: true, output: stdout.trim().slice(0, 400) });
       }
     }
-    return { ok: true, folderPath: safeFolderPath, parentId, uploaded: results };
+    return {
+      ok: true,
+      channel: "gdrive-cli",
+      folderPath: safeFolderPath,
+      folderId: parentId,
+      folderUrl: parentId ? `https://drive.google.com/drive/folders/${parentId}` : folderUrl || null,
+      parentId,
+      uploaded: results,
+    };
   } catch (err) {
     return {
       ok: false,
       code: err?.code || undefined,
       folderPath,
+      ...(folderUrl ? { folderUrl } : {}),
       error: err?.stderr || err?.message || String(err),
       uploaded: results,
     };

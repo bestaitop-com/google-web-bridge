@@ -2,10 +2,11 @@
 import { flowExportAsset, flowGenerateImage, flowGenerateVideo, flowRemoveBackground, flowRunQuickTool, inspectFlow } from "./drivers/flow.mjs";
 import { flowMusicDownloadExisting, flowMusicGenerate, getFlowMusicCredits } from "./drivers/flowmusic.mjs";
 import { listDriveFolderWeb, pullFromDriveWeb, resolveEffectiveDriveFolderPath, uploadFilesToDriveWeb } from "./drivers/gdrive-web.mjs";
+import { uploadFilesViaRclone } from "./drivers/rclone-gdrive.mjs";
 import { confirmDeepResearchPlan, confirmGeminiTaskCard, downloadGeminiArtifacts, pollGeminiSession, resolveAutoApprove, runGeminiBatch, runGeminiWeb, stopGeminiGeneration, waitForGeminiSession, waitForGeminiSessions } from "./drivers/gemini-web.mjs";
 import { askNotebook, exportNotebookStudioArtifacts, generateNotebookStudioArtifacts, inspectNotebook, inspectNotebookStudio, setNotebookInstructions, uploadNotebookSources } from "./drivers/notebook.mjs";
 import { applyChangesToRepo } from "./lib/apply.mjs";
-import { CdpClient, readChromeWsUrl, resolvePersistCdp, resolveWindowMode } from "./lib/cdp.mjs";
+import { CdpClient, readChromeWsUrl, resolveChromeProfile, resolvePersistCdp, resolveWindowMode } from "./lib/cdp.mjs";
 import { CLI_VERSION, asBool, asList, asNum, asPathList, parseArgs, resolvePromptOption } from "./lib/cli-args.mjs";
 import { ensureDaemonRunning, getDaemonStatus, stopDaemon } from "./lib/daemon.mjs";
 import { runDoctor } from "./lib/doctor.mjs";
@@ -25,7 +26,7 @@ Commands:
                                           Read/write ~/.google-web-bridge/config.json (shared by MCP, CLI, and daemon)
   daemon [status|start|stop|restart]      Manage the single-instance local CDP multiplexer daemon (prevents repeated popups)
   worker-close                            Close the dedicated same-profile background Chrome worker window
-  worker-prune [--idle-min 30] [--all-idle] [--dry-run]
+  worker-prune [--idle-min 10] [--all-idle] [--force-stale-min <n>] [--session <key>] [--dry-run]
                                           Close idle/completed zombie tabs inside the worker pool (never touches active tasks or personal tabs)
   worker-rescue [--no-open]               Rescue any abnormally tiny, off-screen, or corner-trapped user Chrome windows
   sessions [--surface ...] [--prefix ...] [--prune-bare [--execute]]
@@ -35,11 +36,11 @@ Commands:
 
   pack --repo <dir> [--out <dir>] [--format zip|txt|both] [--max-file-bytes 2097152] [--max-txt-file-bytes 524288]
        [--extra-ignore /data ...] [--no-gitignore] [--git-tracked-only] [--gdrive] [--gdrive-folder ai-collab/foo]
-  drive-upload --file <path> [--file ...] [--folder ai-collab/foo] [--folder-url <url>] [--channel auto|web|cli]
+  drive-upload --file <path> [--file ...] [--folder ai-collab/foo] [--folder-url <url>] [--channel auto|rclone|web|cli]
   drive-list [--folder ai-collab/foo] [--folder-url <url>]
   drive-pull --url <driveUrlOrId> [--file-name <name>] [--out-dir <dir>]
   repo-apply --source <zipOrDir> --target <repoDir> [--execute] [--backup-dir <dir>]
-  gemini (--prompt <text>|- | --prompt-file <path>) [--mode chat|task] [--model fast|thinking|pro|auto|hydrogen|neon|carbon]
+  gemini (--prompt <text>|- | --prompt-file <path>) [--mode chat|task] [--model fast|thinking|pro|auto|hydrogen|helium|neon|carbon]
          [--thinking low|medium|high] [--tool none|deep_research|canvas|image|video|music] [--auto-confirm-dr]
          [--session <key>] [--url <url>] [--new] [--temporary] [--file <path> ...] [--no-wait] [--timeout <ms>]
          [--upload-timeout <ms>] [--wait-for-reset] [--max-reset-wait 5400000] [--ignore-cooldown] [--allow-over-concurrency]
@@ -47,32 +48,32 @@ Commands:
   gemini-batch --jsonl <path> [--out-dir <dir>] [--concurrency 2] [--mode chat|task] [--model thinking] [--thinking high]
                [--temporary] [--auto-approve|--no-auto-approve]
   gemini-poll [--session <key>] [--url <url>] [--auto-approve|--no-auto-approve]
-  gemini-download [--session <key>] [--url <url>] [--out-dir <dir>] [--file <name>] [--latest-only] [--timeout 120000]
+  gemini-download [--session <key>] [--url <url>] [--out-dir <dir>] [--file <name>] [--latest-only] [--timeout 180000]
                                           Download generated file cards (.zip/patches/reports) from a Gemini Task tab
   gemini-wait [--session <key> | --sessions <k1,k2,...>] [--wait-mode all|any] [--out-dir <dir>] [--download-dir <dir>]
               [--continue-on-error] [--url <url>] [--min-responses <n>] [--timeout 3600000] [--poll 4000] [--max-poll 15000]
-              [--stall-timeout 900000] [--dr-stall-timeout 2700000] [--dr-chart-stall-timeout 1500000] [--stall-reload-ms 240000] [--max-page-error-retries 1] [--max-stall-reloads 2] [--no-auto-stop-on-stall]
-              [--out <file>] [--auto-out-threshold 12000] [--preview 2000] [--notify] [--quiet] [--auto-approve|--no-auto-approve]
-  gemini-stop [--session <key>] [--url <url>]
-                                          Click the Stop button to safely pause an active or stalled Gemini generation
+              [--stall-timeout 900000] [--dr-stall-timeout 2700000] [--dr-chart-stall-timeout 1500000] [--stall-reload-ms 240000] [--max-page-error-retries 1] [--max-stall-reloads 2] [--no-auto-stop-on-stall] [--auto-confirm-dr]
+              [--out <file>] [--auto-out-threshold 12000] [--preview 2000] [--keep-tab] [--notify] [--quiet] [--auto-approve|--no-auto-approve]
+  gemini-stop [--session <key>] [--url <url>] [--close-tab]
+                                          Click the Stop button to safely pause an active or stalled Gemini generation (add --close-tab to close its pooled tab)
   task-confirm [--session <key>] [--url <url>] [--decision allow|deny] [--expect <text>] [--index 0] [--wait]
   deep-research-confirm [--session <key>] [--url <url>] [--no-wait]
 
   notebook-inspect [--url <url>] [--session <key>]
   notebook-upload --file <path> [--file ...] [--url <url>] [--session <key>]
   notebook-instructions --text <instructions> [--url <url>] [--session <key>]
-  notebook-ask (--prompt <text>|- | --prompt-file <path>) [--model fast|thinking|pro|hydrogen|neon|carbon] [--thinking high]
+  notebook-ask (--prompt <text>|- | --prompt-file <path>) [--model fast|thinking|pro|hydrogen|helium|neon|carbon] [--thinking high]
                [--url <url>] [--session <key>]
   notebook-studio-inspect [--url <url>] [--session <key>]
   notebook-studio-generate --types audio_overview,slide_deck [--prompt <focus>] [--wait] [--url <url>] [--session <key>]
   notebook-studio-export [--out-dir <dir>] [--all] [--match <title>] [--url <url>] [--session <key>]
 
   flow-inspect [--url <url>] [--session <key>]
-  flow-image --prompt <text> [--out-dir <dir>] [--filename <name>] [--aspect 16:9] [--res 2K] [--thinking medium]
+  flow-image --prompt <text> [--out-dir <dir>] [--filename <name>] [--model <name>] [--aspect 16:9] [--res 2K] [--thinking medium]
              [--count 1] [--ref <imgPath> ...] [--cutout] [--cutout-mode auto|grabcut|corner|white] [--dry-run]
   flow-video --prompt <text> [--out-dir <dir>] [--video-mode ingredients|frames] [--model "Omni 1.2 Flash"]
              [--aspect 16:9] [--res 720p] [--duration 8] [--max-credits 50] [--dry-run]
-  flow-export [--url <editUrl>] [--out-dir <dir>] [--quality 2K|4K|8K] [--no-allow-paid]
+  flow-export [--url <editUrl>] [--out-dir <dir>] [--quality 2K|4K|8K] [--allow-paid]
   flow-remove-bg --image <path> [--prompt <keepDesc>] [--out-dir <dir>] [--filename <name>] [--dry-run]
   flow-quick-tool --tool <name> [--image <path>] [--ref <imgPath> ...] [--prompt <text>] [--out-dir <dir>] [--dry-run]
 
@@ -186,6 +187,7 @@ async function main() {
           persistCdp: resolvePersistCdp(),
           autoApproveDefault: resolveAutoApprove(),
           windowMode: resolveWindowMode(),
+          chromeProfile: resolveChromeProfile(),
           config: redactConfigForDisplay(loadConfigSync()),
           activeCooldowns,
           workerWindow,
@@ -223,10 +225,15 @@ async function main() {
       result = await withBridgeLock("chrome-bridge", { surface: "bridge", action: "prune-worker" }, async () => {
         const cdp = await CdpClient.acquire();
         try {
-          const idleMin = opts["idle-min"] !== undefined ? asNum(opts["idle-min"]) : 30;
+          const idleMin = opts["idle-min"] !== undefined ? asNum(opts["idle-min"]) : 10;
+          const forceStaleMin = opts["force-stale-min"] !== undefined ? asNum(opts["force-stale-min"]) : 0;
+          const sessionKeys = asList(opts.session).flatMap((s) => String(s).split(",").map((x) => x.trim()).filter(Boolean));
           return await cdp.pruneIdleWorkerTabs({
             idleMs: Math.max(0, Number(idleMin) || 0) * 60 * 1000,
             allIdle: asBool(opts["all-idle"], false),
+            forceStaleMs: Math.max(0, Number(forceStaleMin) || 0) * 60 * 1000,
+            sessionKeys: sessionKeys.length > 0 ? sessionKeys : null,
+            closeLastMainSlot: asBool(opts["close-last"], false),
             dryRun: asBool(opts["dry-run"], false),
           });
         } finally {
@@ -241,17 +248,35 @@ async function main() {
       const channel = (opts.channel || "auto").toLowerCase();
       const timeoutMs = opts.timeout !== undefined ? asNum(opts.timeout) : undefined;
       const webOpts = { files, folderPath, folderUrl, ...(timeoutMs ? { timeoutMs } : {}) };
-      if (channel === "web" || folderUrl) {
+      if (channel === "rclone") {
+        result = await uploadFilesViaRclone(webOpts);
+      } else if (channel === "web") {
         result = await uploadFilesToDriveWeb(webOpts);
       } else if (channel === "cli") {
-        result = await syncPackedFilesToGdrive(files, folderPath);
+        result = await syncPackedFilesToGdrive(files, folderPath, { folderUrl, timeoutMs });
       } else {
-        const cliRes = await syncPackedFilesToGdrive(files, folderPath);
-        if (cliRes?.ok) {
-          result = { ...cliRes, channel: "gdrive-cli" };
+        const rcloneRes = await uploadFilesViaRclone(webOpts);
+        if (rcloneRes?.ok) {
+          result = rcloneRes;
+        } else if (
+          rcloneRes?.code === "SECRET_FILE_BLOCKED" ||
+          rcloneRes?.code === "INVALID_ARGUMENT" ||
+          rcloneRes?.code === "FILE_NOT_FOUND"
+        ) {
+          result = rcloneRes;
         } else {
-          const webRes = await uploadFilesToDriveWeb({ files, folderPath, folderUrl });
-          result = { ...webRes, cliFallbackError: cliRes?.error || null };
+          const cliRes = await syncPackedFilesToGdrive(files, folderPath, {
+            folderUrl,
+            timeoutMs: Math.min(25000, timeoutMs || 25000),
+          });
+          if (cliRes?.ok) {
+            result = { ...cliRes, channel: "gdrive-cli", rcloneFallbackError: rcloneRes?.error || null };
+          } else if (cliRes?.code === "SECRET_FILE_BLOCKED" || cliRes?.code === "INVALID_ARGUMENT" || cliRes?.code === "FILE_NOT_FOUND") {
+            result = cliRes;
+          } else {
+            const webRes = await uploadFilesToDriveWeb(webOpts);
+            result = { ...webRes, rcloneFallbackError: rcloneRes?.error || null, cliFallbackError: cliRes?.error || null };
+          }
         }
       }
       break;
@@ -358,7 +383,7 @@ async function main() {
         outDir: opts["out-dir"] || opts.out || null,
         fileName: opts.file || opts.name || null,
         latestTurnOnly: asBool(opts["latest-only"], false),
-        timeoutMs: asNum(opts.timeout, 120000),
+        timeoutMs: asNum(opts.timeout, 180000),
       });
       if (result && result.ok === false && !result.partialOk) {
         process.exitCode = 1;
@@ -406,7 +431,9 @@ async function main() {
         autoOutThresholdChars: asNum(opts["auto-out-threshold"], 12000),
         previewChars: asNum(opts.preview, 2000),
         notify: asBool(opts.notify, false),
+        closeTabOnComplete: !asBool(opts["keep-tab"], false),
         autoApprove: autoApproveOpt,
+        autoConfirmDeepResearch: asBool(opts["auto-confirm-dr"], false),
         onProgress: progressFn,
       };
       if (multiSessions.length > 0) {
@@ -431,7 +458,11 @@ async function main() {
       break;
     }
     case "gemini-stop":
-      result = await stopGeminiGeneration({ sessionKey: opts.session || null, conversationUrl: opts.url || null });
+      result = await stopGeminiGeneration({
+        sessionKey: opts.session || null,
+        conversationUrl: opts.url || null,
+        closeTab: asBool(opts["close-tab"], false),
+      });
       break;
     case "task-confirm":
       result = await confirmGeminiTaskCard({
@@ -506,6 +537,7 @@ async function main() {
         sessionKey: opts.session,
         outDir: opts["out-dir"],
         filename: opts.filename,
+        model: opts.model || null,
         aspect: opts.aspect || "16:9",
         resolution: opts.res || "2K",
         thinking: opts.thinking || "medium",
@@ -543,7 +575,7 @@ async function main() {
         editUrl: opts.url,
         outDir: opts["out-dir"],
         quality: opts.quality || "2K",
-        allowPaidUpscale: asBool(opts["no-allow-paid"], false) ? false : opts["allow-paid"] !== undefined ? asBool(opts["allow-paid"], true) : true,
+        allowPaidUpscale: asBool(opts["no-allow-paid"], false) ? false : opts["allow-paid"] !== undefined ? asBool(opts["allow-paid"], false) : false,
       });
       break;
     case "flow-remove-bg":

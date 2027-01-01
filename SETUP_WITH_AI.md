@@ -25,7 +25,7 @@
    - **后台标签模式（`windowMode`）**：默认 `worker`（独立最小化窗口 `GWB Worker (Background AI)`，空窗 15 分钟自动关闭）；想单窗口零闪窗可选 **`main`**（主窗口后台标签池，强烈建议配合仓库可选零联网扩展 `extensions/gwb-tab-group/` 自动折叠进最左侧 **`GWB`** 分组并防内存节省丢弃）。
 2. **AI 客户端 & 三件套说明**：勾选要配置的客户端（或仅 CLI）。说明为何必须配齐 **① MCP Server（日常 95% 强类型调用）+ ② 全局 `gwb` CLI（`gwb gemini-wait --notify` 后台 0 Token 等待、超 12,000 字自动落盘）+ ③ `./skills/google-web-bridge/` Skill**：缺 CLI/Skill 时，10–40 分钟长任务只能定时轮询反复重读上下文，白烧大量本地 Token。
 3. **自动化与风险确认**：是否保持默认 `GWB_AUTO_APPROVE_TASK=1`（自动允许 Task 确认卡并记日志，排除删对话弹窗；设为 `0` 改手动确认）。简短告知：报错自动重试 1 次、卡顿先静默刷新再停、断连自动重连 5 次；仅在登录过期/限额/验证码（必人工处理）/重试耗尽时提醒。Flow / Flow Music 默认直接执行并受 `maxCredits` 保护（`--dry-run` 仅询价）。
-4. **可选工具**：是否安装本地媒体脚本依赖（`scripts/requirements.txt` + `ffmpeg`）；Antigravity 用户顺手提醒启用官方 `gdrive` 插件，GB 级大文件建议 `rclone`。
+4. **可选工具**：是否安装本地媒体脚本依赖（`scripts/requirements.txt` + `ffmpeg`）；`gdrive_upload` 已内置 `rclone` 通道（`auto` 按 `rclone -> gdrive-cli -> web` 自动回退），Antigravity 用户亦可启用官方 `gdrive` 插件，多 Chrome Profile 用户可用 `gwb config set chromeProfile "<目录/名称/邮箱>"` 锁定账号。
 
 ### 阶段 3：按我的选择一键装好并验收
 严禁复制 Cookie、提取 Token 或绕过任何弹窗/验证码：

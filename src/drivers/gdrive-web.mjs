@@ -1,13 +1,13 @@
-import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { BridgeError, CdpClient } from "../lib/cdp.mjs";
+import { BridgeError, assertUploadFrame, validateUploadFiles } from "../lib/cdp.mjs";
+import { setChooserFiles, withWorkerTask } from "../lib/worker-task.mjs";
 import { BRIDGE_HOME, randomJitterMs, sleep, withBridgeLock } from "../lib/lock.mjs";
-import { isSecretFilePath } from "../lib/safe-path.mjs";
 import { recordSurfaceAction, waitForSurfacePacing } from "../lib/state.mjs";
 
 const DRIVE_MY_DRIVE = "https://drive.google.com/drive/my-drive";
+const DRIVE_ORIGIN = new URL(DRIVE_MY_DRIVE).origin;
 
 export function extractDriveId(urlOrId) {
   if (!urlOrId) return { id: null, kind: "unknown" };
@@ -110,35 +110,97 @@ async function waitForDriveFolderActive(cdp, sessionId, { folderId = null, folde
   await sleep(randomJitterMs(900, 1400));
 }
 
-async function readDriveItems(cdp, sessionId) {
+async function readDriveItems(cdp, sessionId, { scrollAll = false } = {}) {
   return cdp.evalJs(
     sessionId,
-    `(() => {
-      const rows = [...document.querySelectorAll('[data-id][role="row"], [data-id][data-target="doc"]')];
-      const seen = new Set();
-      const out = [];
-      for (const el of rows) {
-        const id = el.getAttribute('data-id');
-        if (!id || seen.has(id)) continue;
-        seen.add(id);
-        const rowAria = (el.getAttribute('aria-label') || '').trim();
-        const nameEl = el.querySelector('[data-tooltip], [aria-label], .KL4NAf, [role="gridcell"]');
-        const rawText = (el.textContent || '').trim().replace(/\\s+/g, ' ');
-        const tip = nameEl?.getAttribute('data-tooltip') || '';
-        const base = (tip || rowAria || rawText)
-          .replace(/\\s*\\u66f4\\u591a\\u4fe1\\u606f.*$/, '')
-          .replace(/\\s*More info.*$/i, '')
-          .replace(/More actions.*$/i, '')
-          .replace(/\\s*\\u66f4\\u591a\\u64cd\\u4f5c.*$/, '')
-          .replace(/\\s+(Folder|\\u6587\\u4ef6\\u5939|Google Docs|Google Sheets|Google Slides|Google \\u6587\\u6863|Google \\u8868\\u683c|Google \\u5e7b\\u706f\\u7247|Google \\u534f\\u4f5c\\u5e73\\u53f0|Compressed archive|\\u538b\\u7f29\\u5305|\\u6587\\u672c|\\u4ee3\\u7801|PDF|\\u56fe\\u50cf|\\u89c6\\u9891|\\u97f3\\u9891|ZIP)$/i, '')
-          .trim();
-        const isFolder = (/(\\u6587\\u4ef6\\u5939|\\bFolder\\b)/i.test(rowAria + ' ' + tip) ||
-          !!el.querySelector('svg path[d*="M10 4H4"], [data-mime-type*="folder"]')) &&
-          !/\\.[a-z0-9]{1,6}$/i.test(base);
-        out.push({ id, name: base.slice(0, 140), rawText: rawText.slice(0, 140), aria: rowAria.slice(0, 140), isFolder });
+    `(async () => {
+      const stripTypeSuffix = (s) => String(s || '')
+        .replace(/\\s*\\u66f4\\u591a\\u4fe1\\u606f.*$/, '')
+        .replace(/\\s*More info.*$/i, '')
+        .replace(/More actions.*$/i, '')
+        .replace(/\\s*\\u66f4\\u591a\\u64cd\\u4f5c.*$/, '')
+        .replace(/\\s+(Folder|\\u6587\\u4ef6\\u5939|Google Docs|Google Sheets|Google Slides|Google \\u6587\\u6863|Google \\u8868\\u683c|Google \\u5e7b\\u706f\\u7247|Google \\u534f\\u4f5c\\u5e73\\u53f0|Microsoft Word|Microsoft Excel|Microsoft PowerPoint|Markdown|Plain Text|\\u7eaf\\u6587\\u672c|Compressed archive|\\u538b\\u7f29\\u5305|\\u6587\\u672c|\\u4ee3\\u7801|PDF|\\u56fe\\u50cf|\\u89c6\\u9891|\\u97f3\\u9891|ZIP)$/i, '')
+        .trim();
+      const collected = new Map();
+      const grab = () => {
+        const rows = [...document.querySelectorAll('[data-id][role="row"], [data-id][data-target="doc"]')];
+        for (const el of rows) {
+          const id = el.getAttribute('data-id');
+          if (!id || collected.has(id)) continue;
+          const rowAria = (el.getAttribute('aria-label') || '').trim();
+          const nameSpan = (el.querySelector('[data-column-field="6"] [data-tooltip], [role="gridcell"] [data-tooltip]')?.textContent || '').trim();
+          const nameEl = el.querySelector('[data-tooltip], [aria-label], .KL4NAf, [role="gridcell"]');
+          const rawText = (el.textContent || '').trim().replace(/\\s+/g, ' ');
+          const tip = nameEl?.getAttribute('data-tooltip') || '';
+          const base = nameSpan || stripTypeSuffix(tip || rowAria || rawText);
+          const isFolder = (/(\\u6587\\u4ef6\\u5939|\\bFolder\\b)/i.test(rowAria + ' ' + tip) ||
+            !!el.querySelector('svg path[d*="M10 4H4"], [data-mime-type*="folder"]')) &&
+            !/\\.[a-z0-9]{1,6}$/i.test(base);
+          collected.set(id, { id, name: base.slice(0, 140), rawText: rawText.slice(0, 140), aria: rowAria.slice(0, 140), isFolder });
+        }
+      };
+      grab();
+      if (${JSON.stringify(Boolean(scrollAll))}) {
+        const findScroller = () => {
+          let cur = document.querySelector('[data-id][role="row"], [data-id][data-target="doc"]');
+          while (cur && cur !== document.documentElement) {
+            const st = getComputedStyle(cur);
+            if ((st.overflowY === 'auto' || st.overflowY === 'scroll' || st.overflowY === 'overlay') &&
+              cur.scrollHeight > cur.clientHeight + 20 &&
+              cur.clientHeight > 200) {
+              return cur;
+            }
+            cur = cur.parentElement;
+          }
+          return [...document.querySelectorAll('*')].filter((el) => {
+            const st = getComputedStyle(el);
+            return (st.overflowY === 'auto' || st.overflowY === 'scroll' || st.overflowY === 'overlay') &&
+              el.scrollHeight > el.clientHeight + 20 &&
+              el.clientHeight > 200 &&
+              el.querySelector('[data-id][role="row"], [data-id][data-target="doc"]');
+          }).sort((a, b) => b.scrollHeight - a.scrollHeight)[0] || null;
+        };
+        const scroller = findScroller();
+        if (scroller) {
+          let stable = 0;
+          let lastSize = collected.size;
+          let lastScrollHeight = scroller.scrollHeight;
+          const stepPx = Math.max(400, Math.floor(scroller.clientHeight * 0.85));
+          for (let i = 0; i < 60; i++) {
+            const atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 8;
+            if (!atBottom) {
+              scroller.scrollTop = Math.min(scroller.scrollHeight, scroller.scrollTop + stepPx);
+              await new Promise((r) => setTimeout(r, 250));
+              grab();
+              if (collected.size !== lastSize || scroller.scrollHeight !== lastScrollHeight) {
+                stable = 0;
+                lastSize = collected.size;
+                lastScrollHeight = scroller.scrollHeight;
+              }
+              continue;
+            }
+            // At bottom: Drive lazy-loads next page (~50 items) asynchronously (typically 1-2s over proxy)
+            scroller.scrollTop = scroller.scrollHeight;
+            await new Promise((r) => setTimeout(r, 750));
+            grab();
+            const grew = collected.size !== lastSize || scroller.scrollHeight !== lastScrollHeight;
+            const hasLoader = !!scroller.querySelector('[role="progressbar"]');
+            if (!grew && !hasLoader) {
+              stable++;
+              const needStable = collected.size >= 45 ? 4 : 2;
+              if (stable >= needStable) break;
+            } else {
+              stable = 0;
+              lastSize = collected.size;
+              lastScrollHeight = scroller.scrollHeight;
+            }
+          }
+          scroller.scrollTop = 0;
+        }
       }
-      return out;
-    })()`
+      return [...collected.values()];
+    })()`,
+    { timeoutMs: scrollAll ? 45000 : 15000 }
   );
 }
 
@@ -295,18 +357,8 @@ export async function uploadFilesToDriveWeb({
   timeoutMs = 180000,
   deadlineAtMs = null,
 }) {
-  if (!files || files.length === 0) {
-    throw new BridgeError("INVALID_ARGUMENT", "At least one file path is required");
-  }
+  const absFiles = validateUploadFiles(files);
   const effectiveFolderPath = resolveEffectiveDriveFolderPath({ folderPath, folderUrl });
-  const absFiles = files.map((f) => {
-    const abs = path.resolve(f);
-    if (!fs.existsSync(abs)) throw new BridgeError("FILE_NOT_FOUND", `File does not exist: ${abs}`);
-    if (isSecretFilePath(abs)) {
-      throw new BridgeError("SECRET_FILE_BLOCKED", `Refusing to upload sensitive/credential file to Google Drive: ${path.basename(abs)}`);
-    }
-    return abs;
-  });
 
   const lockWaitMs = Math.max(5000, resolveDriveUploadWaitBudget(timeoutMs, deadlineAtMs) || 15000);
   return withBridgeLock(
@@ -314,10 +366,9 @@ export async function uploadFilesToDriveWeb({
     { surface: "gdrive-web", action: "upload" },
     async () => {
       await waitForSurfacePacing("gdrive-web", 1500);
-      const cdp = await CdpClient.acquire();
-      try {
+      return withWorkerTask("gdrive-web", async (cdp, openTab) => {
         const startUrl = folderUrl || DRIVE_MY_DRIVE;
-        const { sessionId } = await cdp.openWorkerTab(startUrl);
+        const { sessionId } = await openTab(startUrl, { tabKey: "gdrive-web:drive" });
         await waitForDriveReady(cdp, sessionId);
         await cdp.assertNoRecaptchaOrBlock(sessionId);
 
@@ -331,6 +382,21 @@ export async function uploadFilesToDriveWeb({
             folderName: dest.folderName,
           });
         }
+
+        // Close any stale finished upload tray before triggering a new upload so prior "已完成 N 项上传" cannot confuse completion polling
+        await cdp.evalJs(
+          sessionId,
+          `(() => {
+            const vis = (e) => e && e.getBoundingClientRect().width > 0;
+            for (const d of document.querySelectorAll('[role="dialog"], [role="region"]')) {
+              if (!vis(d)) continue;
+              const txt = (d.innerText || '').trim();
+              if (!/\\u5df2\\u5b8c\\u6210\\s*\\d+\\s*\\u9879\\u4e0a\\u4f20|\\d+\\s+uploads?\\s+complete/i.test(txt)) continue;
+              const closeBtn = [...d.querySelectorAll('button')].find((b) => vis(b) && /\\u5173\\u95ed|Close/i.test((b.getAttribute('aria-label') || b.textContent || '').trim()));
+              closeBtn?.click();
+            }
+          })()`
+        ).catch(() => {});
 
         // Intercept OS file chooser completely via CDP so zero Windows file dialog ever pops up!
         // Retry once on DRIVE_CHOOSER_TIMEOUT (background collapsed tabs can drop menu focus on first click).
@@ -354,6 +420,7 @@ export async function uploadFilesToDriveWeb({
               ? 15000
               : 20000;
 
+          const frameId = await assertUploadFrame(cdp, sessionId, DRIVE_ORIGIN);
           await cdp.call("Page.setInterceptFileChooserDialog", { enabled: true }, sessionId);
 
           let chooserResolve;
@@ -386,11 +453,12 @@ export async function uploadFilesToDriveWeb({
             }
 
             const chooser = await chooserPromise;
-            await cdp.call(
-              "DOM.setFileInputFiles",
-              { backendNodeId: chooser.backendNodeId, files: absFiles },
-              sessionId
-            );
+            await setChooserFiles(cdp, sessionId, {
+              expectedOrigin: DRIVE_ORIGIN,
+              frameId,
+              chooser,
+              files: absFiles,
+            });
             break;
           } catch (err) {
             if (err?.code === "DRIVE_CHOOSER_TIMEOUT" && chooserAttempt === 0) {
@@ -410,8 +478,11 @@ export async function uploadFilesToDriveWeb({
         // If Drive asks "替换现有文件 / Replace existing file", click Keep/Replace automatically (prefer Replace so folder stays clean)
         const expectedNames = absFiles.map((f) => path.basename(f));
         const waitBudgetMs = resolveDriveUploadWaitBudget(timeoutMs, deadlineAtMs);
-        const deadline = Date.now() + waitBudgetMs;
+        const uploadStartedAt = Date.now();
+        const deadline = uploadStartedAt + waitBudgetMs;
         let matchedItems = [];
+        let reloadedAfterTrayDone = false;
+        let lastScrollScanAt = 0;
 
         while (Date.now() < deadline) {
           await sleep(1200);
@@ -420,7 +491,7 @@ export async function uploadFilesToDriveWeb({
             `(() => {
               const vis = (e) => e && e.getBoundingClientRect().width > 0;
               const dlgs = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"]')].filter(vis);
-              const dlg = dlgs.find((d) => /\\u4e0a\\u4f20\\u9009\\u9879|\\u66ff\\u6362\\u5df2\\u6709\\u6587\\u4ef6|Upload options|Replace existing/i.test(d.innerText || '')) || dlgs[dlgs.length - 1];
+              const dlg = dlgs.find((d) => /\\u4e0a\\u4f20\\u9009\\u9879|\\u66ff\\u6362\\u5df2\\u6709\\u6587\\u4ef6|Upload options|Replace existing/i.test(d.innerText || ''));
               if (!dlg) return;
               const replaceRadio = [...dlg.querySelectorAll('[role="radio"], input[type="radio"], label')].find((el) =>
                 vis(el) && /\\u66ff\\u6362|Replace/i.test((el.innerText || el.getAttribute('aria-label') || '').trim())
@@ -433,28 +504,46 @@ export async function uploadFilesToDriveWeb({
             })()`
           ).catch(() => {});
 
-          const items = await readDriveItems(cdp, sessionId);
+          const trayState = await cdp.evalJs(
+            sessionId,
+            `(() => {
+              const vis = (e) => e && e.getBoundingClientRect().width > 0;
+              const trays = [...document.querySelectorAll('[role="dialog"], [role="region"], [aria-live]')]
+                .filter((e) => vis(e) && !e.closest('nav, [role="navigation"]'))
+                .map((e) => (e.innerText || '').trim())
+                .filter((t) => /\\u4e0a\\u4f20|upload|keep as separate|\\u4fdd\\u5b58\\u4e3a\\u5355\\u72ec/i.test(t));
+              const joined = trays.join('\\n');
+              const isUploading = /\\u6b63\\u5728\\u4e0a\\u4f20|\\u6b63\\u5728\\u5f00\\u59cb\\u4e0a\\u4f20|Uploading\\s+\\d+|Starting\\s+upload/i.test(joined);
+              const hasDone = /\\u5df2\\u5b8c\\u6210\\s*\\d+\\s*\\u9879\\u4e0a\\u4f20|\\d+\\s+uploads?\\s+complete|\\u4fdd\\u5b58\\u4e3a\\u5355\\u72ec\\u6587\\u4ef6|Keep as separate file/i.test(joined);
+              return { isUploading, hasDone };
+            })()`
+          ).catch(() => ({ isUploading: false, hasDone: false }));
+
+          const items = await readDriveItems(cdp, sessionId, { scrollAll: false });
           matchedItems = matchDriveUploadedItems(items, expectedNames);
 
-          // If Drive completed upload in the upload tray (e.g. "版本 N" / "已完成 1 项上传") before refreshing an empty folder grid, reload once to get committed [data-id]
-          if (matchedItems.length < expectedNames.length) {
-            const trayDone = await cdp.evalJs(
-              sessionId,
-              `(() => {
-                const visText = (document.body?.innerText || '');
-                return /\\u5df2\\u5b8c\\u6210\\s*\\d+\\s*\\u9879\\u4e0a\\u4f20|\\d+\\s+uploads?\\s+complete|\\u4fdd\\u5b58\\u4e3a\\u5355\\u72ec\\u6587\\u4ef6|Keep as separate file/i.test(visText);
-              })()`
-            ).catch(() => false);
-            if (trayDone) {
-              await cdp.navigateTab(sessionId, dest.folderUrl);
-              if (dest.folderId) {
-                await waitForDriveFolderActive(cdp, sessionId, { folderId: dest.folderId, folderName: dest.folderName });
-              } else {
-                await waitForDriveReady(cdp, sessionId);
-              }
-              const refreshed = await readDriveItems(cdp, sessionId);
-              matchedItems = matchDriveUploadedItems(refreshed, expectedNames);
+          // For >50-item virtualized folders, once the upload tray is no longer actively uploading,
+          // scroll-scan the Drive list to verify items beyond the first 50 rows without prematurely reloading.
+          if (matchedItems.length < expectedNames.length && !trayState?.isUploading) {
+            const nowMs = Date.now();
+            if (trayState?.hasDone || nowMs - lastScrollScanAt >= 6000) {
+              lastScrollScanAt = nowMs;
+              const allItems = await readDriveItems(cdp, sessionId, { scrollAll: true });
+              matchedItems = matchDriveUploadedItems(allItems, expectedNames);
             }
+          }
+
+          // Only reload AT MOST ONCE if Drive reported upload complete in the tray and scroll-scan still missed an item (e.g. stale grid cache)
+          if (matchedItems.length < expectedNames.length && !trayState?.isUploading && trayState?.hasDone && !reloadedAfterTrayDone) {
+            reloadedAfterTrayDone = true;
+            await cdp.navigateTab(sessionId, dest.folderUrl);
+            if (dest.folderId) {
+              await waitForDriveFolderActive(cdp, sessionId, { folderId: dest.folderId, folderName: dest.folderName });
+            } else {
+              await waitForDriveReady(cdp, sessionId);
+            }
+            const refreshed = await readDriveItems(cdp, sessionId, { scrollAll: true });
+            matchedItems = matchDriveUploadedItems(refreshed, expectedNames);
           }
 
           // Only finish once every uploaded file has a real committed [data-id] row in the Drive folder grid
@@ -487,9 +576,7 @@ export async function uploadFilesToDriveWeb({
           requestedFiles: expectedNames,
           uploaded: matchedItems,
         };
-      } finally {
-        await cdp.release();
-      }
+      });
     },
     { waitTimeoutMs: lockWaitMs }
   );
@@ -500,10 +587,9 @@ export async function uploadFilesToDriveWeb({
  */
 export async function listDriveFolderWeb({ folderUrl = null, folderPath = null } = {}) {
   return withBridgeLock("chrome-bridge", { surface: "gdrive-web", action: "list" }, async () => {
-    const cdp = await CdpClient.acquire();
-    try {
+    return withWorkerTask("gdrive-web", async (cdp, openTab) => {
       const startUrl = folderUrl || DRIVE_MY_DRIVE;
-      const { sessionId } = await cdp.openWorkerTab(startUrl);
+      const { sessionId } = await openTab(startUrl, { tabKey: "gdrive-web:drive" });
       await waitForDriveReady(cdp, sessionId);
       await cdp.assertNoRecaptchaOrBlock(sessionId);
 
@@ -515,7 +601,7 @@ export async function listDriveFolderWeb({ folderUrl = null, folderPath = null }
       if (folderPath) {
         const segments = String(folderPath).split("/").map((s) => s.trim()).filter(Boolean);
         for (const seg of segments) {
-          const items = await readDriveItems(cdp, sessionId);
+          const items = await readDriveItems(cdp, sessionId, { scrollAll: true });
           const hit = items.find((it) => it.isFolder && it.name === seg)
             || items.find((it) => it.isFolder && (it.rawText.startsWith(seg) || it.aria.startsWith(seg)));
           if (!hit) {
@@ -528,7 +614,7 @@ export async function listDriveFolderWeb({ folderUrl = null, folderPath = null }
         }
       }
 
-      const items = await readDriveItems(cdp, sessionId);
+      const items = await readDriveItems(cdp, sessionId, { scrollAll: true });
       return {
         ok: true,
         channel: "drive-web",
@@ -544,9 +630,7 @@ export async function listDriveFolderWeb({ folderUrl = null, folderPath = null }
             : `https://drive.google.com/file/d/${it.id}/view`,
         })),
       };
-    } finally {
-      await cdp.release();
-    }
+    });
   });
 }
 
@@ -567,8 +651,7 @@ export async function pullFromDriveWeb({
   await fsp.mkdir(destDir, { recursive: true });
 
   return withBridgeLock("chrome-bridge", { surface: "gdrive-web", action: "pull" }, async () => {
-    const cdp = await CdpClient.acquire();
-    try {
+    return withWorkerTask("gdrive-web", async (cdp, openTab) => {
       const parsed = extractDriveId(driveUrlOrId);
       if (!parsed.id) {
         throw new BridgeError("INVALID_DRIVE_ID", `Could not parse Google Drive ID from: ${driveUrlOrId}`);
@@ -576,14 +659,15 @@ export async function pullFromDriveWeb({
 
       let targetFileId = parsed.id;
       let targetKind = parsed.kind;
-      const { sessionId } = await cdp.openWorkerTab(
-        targetKind === "folder" ? `https://drive.google.com/drive/folders/${parsed.id}` : DRIVE_MY_DRIVE
+      const { sessionId } = await openTab(
+        targetKind === "folder" ? `https://drive.google.com/drive/folders/${parsed.id}` : DRIVE_MY_DRIVE,
+        { tabKey: "gdrive-web:drive" }
       );
 
       // If caller passed a folder URL + specific fileName, resolve the fileId inside that folder first
       if (targetKind === "folder" && fileName) {
         await waitForDriveReady(cdp, sessionId);
-        const items = await readDriveItems(cdp, sessionId);
+        const items = await readDriveItems(cdp, sessionId, { scrollAll: true });
         const match = items.find((it) => it.name === fileName || it.name.includes(fileName) || it.rawText.includes(fileName));
         if (!match) {
           throw new BridgeError("DRIVE_FILE_NOT_FOUND", `File '${fileName}' not found inside Drive folder ${parsed.id}`, {
@@ -644,8 +728,6 @@ export async function pullFromDriveWeb({
         { timeoutMs }
       );
       return { ok: true, channel: "drive-web", kind: "file", fileId: targetFileId, ...dl };
-    } finally {
-      await cdp.release();
-    }
+    });
   });
 }

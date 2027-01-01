@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -6,16 +6,9 @@ import net from "node:net";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
-import { BRIDGE_HOME, isPidAlive, readLockStatus, sleep, withBridgeLock } from "./lock.mjs";
-import {
-  HEALTHY_WORKER_NORMAL_BOUNDS,
-  isKnownWorkerTarget,
-  isStrayUserUrlInWorker,
-  isUserWindowBoundsAbnormal,
-  isWindowCascadedNearGhost,
-  isWorkerRestoredBoundsAbnormal,
-  mightNeedScreenBoundsCheck,
-} from "./win-ghost.mjs";
+import { BRIDGE_HOME, isPidAlive, sleep, withBridgeLock } from "./lock.mjs";
+import { hasActiveTabLeases, isTabLeased } from "./tab-lease.mjs";
+import { isGhostBoundsSafe, isStrayUserUrlInWorker, isUserWindowBoundsAbnormal } from "./win-ghost.mjs";
 
 export function readDaemonVersion(pkgPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../package.json")) {
   try {
@@ -28,8 +21,8 @@ export function readDaemonVersion(pkgPath = path.resolve(path.dirname(fileURLToP
 const DAEMON_VERSION = readDaemonVersion();
 const MAX_LINE_BUFFER_CHARS = 256 * 1024 * 1024; // allows large lossless WAV/PNG base64 payloads
 const WS_URL_CHECK_THROTTLE_MS = 2000;
-const RESCUED_WINDOW_NORMAL_BOUNDS = { left: 80, top: 60, width: 1360, height: 880, windowState: "normal" };
 const WORKER_BUSY_CHECK_EXPR = `(() => {
+  if (document.readyState !== "complete") return null;
   const vis = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
   const hasStop = [...document.querySelectorAll('button, .stop-icon')].some((b) => {
     if (!vis(b)) return false;
@@ -53,7 +46,7 @@ const WORKER_BUSY_CHECK_EXPR = `(() => {
 
 export function computeDaemonCodeFingerprint() {
   const dir = path.dirname(fileURLToPath(import.meta.url));
-  const files = ["daemon.mjs", "cdp.mjs", "state.mjs", "win-ghost.mjs"];
+  const files = ["daemon.mjs", "cdp.mjs", "state.mjs", "win-ghost.mjs", "lock.mjs", "tab-lease.mjs"];
   const parts = [DAEMON_VERSION];
   for (const name of files) {
     try {
@@ -68,8 +61,37 @@ export function computeDaemonCodeFingerprint() {
 
 const LOCAL_CODE_FINGERPRINT = computeDaemonCodeFingerprint();
 
+// Clients and the daemon must use the same browser identity without persisting its WebSocket URL.
+export function browserInstanceKey(wsUrl) {
+  if (typeof wsUrl !== "string" || !wsUrl) return null;
+  return crypto.createHash("sha256").update(wsUrl).digest("hex").slice(0, 24);
+}
+
+export function workerLockName(browserKey, mode) {
+  if (!/^[a-f0-9]{24}$/.test(browserKey) || (mode !== "worker" && mode !== "main")) {
+    throw new Error("Invalid worker browser key or window mode");
+  }
+  return `worker-window.${browserKey}.${mode}`;
+}
+
+export function workerStatePath(browserKey, mode) {
+  return path.join(BRIDGE_HOME, `${workerLockName(browserKey, mode)}.json`);
+}
+
+export function isRegisteredWorkerTarget(saved, targetId) {
+  if (!saved || typeof targetId !== "string" || !targetId) return false;
+  if (saved.anchorTargetId === targetId || saved.defaultTargetId === targetId || saved.targetId === targetId) return true;
+  return Object.values(saved.tabs || {}).some((tab) => (typeof tab === "string" ? tab : tab?.targetId) === targetId);
+}
+
 export function getDaemonStateFile(override = null) {
-  return override || process.env.GWB_DAEMON_STATE_FILE || path.join(BRIDGE_HOME, "daemon.json");
+  if (override || process.env.GWB_DAEMON_STATE_FILE) return override || process.env.GWB_DAEMON_STATE_FILE;
+  let endpoint = process.env.GWB_CHROME_WS_URL;
+  if (!endpoint && process.env.GWB_DEVTOOLS_PORT_FILE) {
+    const portFile = path.resolve(process.env.GWB_DEVTOOLS_PORT_FILE);
+    endpoint = process.platform === "win32" ? portFile.toLowerCase() : portFile;
+  }
+  return path.join(BRIDGE_HOME, endpoint ? `daemon.${browserInstanceKey(endpoint)}.json` : "daemon.json");
 }
 
 function safeTokenEqual(a, b) {
@@ -101,17 +123,27 @@ async function readDaemonState(stateFile) {
   }
 }
 
-async function writeDaemonStateAtomic(stateFile, data) {
+async function writeStateAtomic(stateFile, data) {
   await fsp.mkdir(path.dirname(stateFile), { recursive: true });
   const tmp = `${stateFile}.${process.pid}.${crypto.randomBytes(3).toString("hex")}.tmp`;
-  await fsp.writeFile(tmp, JSON.stringify(data, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
   try {
+    await fsp.writeFile(tmp, JSON.stringify(data, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
     await fsp.chmod(tmp, 0o600).catch(() => {});
     await fsp.rename(tmp, stateFile);
   } catch (err) {
     await fsp.rm(tmp, { force: true }).catch(() => {});
     throw err;
   }
+}
+
+export async function clearWorkerState(file) {
+  // A tombstone prevents readers from falling back to the old, shared worker registration.
+  const legacy = path.join(path.dirname(file), "worker-window.json");
+  if (file !== legacy && fs.existsSync(legacy)) {
+    await writeStateAtomic(file, null);
+    return;
+  }
+  await fsp.rm(file, { force: true });
 }
 
 async function removeDaemonStateIfOwned(stateFile, pid, token) {
@@ -192,8 +224,10 @@ export async function createDaemonServer({
   getCurrentWsUrl = null,
   connectTimeoutMs = 90000,
   heartbeatMs = 30000,
+  heartbeatTimeoutMs = 30000,
+  heartbeatMaxMisses = 10,
   enableWindowGuard = null,
-  workerStateFile = path.join(BRIDGE_HOME, "worker-window.json"),
+  workerStateFile = null,
   orphanGraceMs = 4000,
   orphanRecentUseCooldownMs = 90000,
   idleWorkerWindowCloseMs = 15 * 60 * 1000,
@@ -209,6 +243,7 @@ export async function createDaemonServer({
   const startedAt = new Date().toISOString();
   let upstream = null;
   let upstreamWsUrl = null;
+  let upstreamBrowserKey = null;
   let upstreamConnecting = null;
   let upstreamConnectCount = 0;
   let totalClientsServed = 0;
@@ -218,55 +253,48 @@ export async function createDaemonServer({
   let seq = 1;
   let closing = false;
   let boundPort = port;
+  let heartbeatMisses = 0;
+  let heartbeatInFlight = false;
 
   const clients = new Set();
   const inflight = new Map(); // upstreamId -> { client, clientId, method, detachSessionId?, internalResolve?, internalReject?, timer? }
   const sessionSubscribers = new Map(); // sessionId -> Set<client> (reference-counted across concurrent clients)
   let lastWsUrlCheckAt = 0;
 
-  // Windows ghost-worker user-window guard state (rescues off-screen cascaded user windows,
-  // rescues stray user tabs trapped in ghost-worker, and reaps orphan idle ghost-worker when user closes Chrome)
-  let rescuedUserWindows = 0;
-  let rescuedUserTabs = 0;
+  // User windows are observed only. Repairs belong to the explicit worker-rescue command.
   let reapedOrphanWorkers = 0;
   let reapedEmptyIdleWorkers = 0;
-  let workerEmptySince = null;
-  let emptyWorkerCheckInFlight = false;
+  let emptyWorker = null;
   let hadNormalUserWindow = false;
   let orphanCheckTimer = null;
-  let orphanCheckInFlight = false;
+  let scanningUpstream = null;
+  let guardScans = 0;
   const seenUserWindowIds = new Set();
-  const rescuedWindowIds = new Set();
-  const rescuingTargetIds = new Set();
-  const guardTimers = new Set();
+  const abnormalUserWindowIds = new Set();
+  const untrackedWorkerTabIds = new Set();
 
-  function clearGuardTimers() {
-    if (orphanCheckTimer) {
-      clearTimeout(orphanCheckTimer);
-      orphanCheckTimer = null;
-    }
-    for (const t of guardTimers) clearTimeout(t);
-    guardTimers.clear();
+  function guardConnected(ws) {
+    return !closing && ws === upstream && ws?.readyState === 1;
   }
 
-  function scheduleGuardTimer(fn, delayMs) {
-    const t = setTimeout(() => {
-      guardTimers.delete(t);
-      Promise.resolve().then(fn).catch(() => {});
-    }, delayMs);
-    if (typeof t.unref === "function") t.unref();
-    guardTimers.add(t);
-    return t;
-  }
-
-  async function readWorkerStateForGuard() {
+  async function readWorkerStateForGuard(browserKey) {
+    const file = workerStateFile || workerStatePath(browserKey, "worker");
+    let raw;
     try {
-      const raw = await fsp.readFile(workerStateFile, "utf8");
-      const parsed = JSON.parse(raw);
-      return parsed && typeof parsed === "object" ? parsed : null;
-    } catch {
-      return null;
+      raw = await fsp.readFile(file, "utf8");
+    } catch (err) {
+      if (err.code === "ENOENT") return null;
+      throw err;
     }
+    const saved = JSON.parse(raw);
+    if (
+      (saved?.mode !== "ghost-worker" && saved?.mode !== "minimized-worker") ||
+      !Number.isInteger(saved.windowId) ||
+      typeof saved.anchorTargetId !== "string" ||
+      !saved.anchorTargetId ||
+      (saved.browserKey !== undefined && saved.browserKey !== browserKey)
+    ) return null;
+    return { file, raw, saved, browserKey };
   }
 
   function callUpstreamInternal(method, params = {}, timeoutMs = 6000, sessionId = undefined) {
@@ -296,333 +324,196 @@ export async function createDaemonServer({
     });
   }
 
-  async function rescueCascadedWindowById(windowId, targetId) {
-    if (!windowId || rescuedWindowIds.has(windowId)) return false;
-    rescuedWindowIds.add(windowId);
-    await callUpstreamInternal("Browser.setWindowBounds", {
-      windowId,
-      bounds: RESCUED_WINDOW_NORMAL_BOUNDS,
-    }).catch(() => {});
-    await callUpstreamInternal("Browser.setWindowBounds", {
-      windowId,
-      bounds: { windowState: "maximized" },
-    }).catch(() => {});
-    if (targetId) {
-      await callUpstreamInternal("Target.activateTarget", { targetId }).catch(() => {});
-    }
-    rescuedUserWindows++;
-    return true;
-  }
-
-  async function getTargetScreenWorkAreaInternal(targetId) {
-    let sid = null;
-    try {
-      const attached = await callUpstreamInternal("Target.attachToTarget", { targetId, flatten: true }, 2000);
-      sid = attached?.sessionId || null;
-      if (!sid) return null;
-      const ev = await callUpstreamInternal(
-        "Runtime.evaluate",
-        {
-          expression: `(() => ({ left: screen.availLeft, top: screen.availTop, width: screen.availWidth, height: screen.availHeight }))()`,
-          returnByValue: true,
-          awaitPromise: false,
-        },
-        2000,
-        sid
-      );
-      const val = ev?.result?.value;
-      if (
-        val &&
-        typeof val === "object" &&
-        Number.isFinite(Number(val.width)) &&
-        Number(val.width) > 0 &&
-        Number.isFinite(Number(val.height)) &&
-        Number(val.height) > 0
-      ) {
-        return {
-          left: Number(val.left) || 0,
-          top: Number(val.top) || 0,
-          width: Number(val.width),
-          height: Number(val.height),
-        };
-      }
-      return null;
-    } catch {
-      return null;
-    } finally {
-      if (sid && (sessionSubscribers.get(sid)?.size || 0) === 0) {
-        callUpstreamInternal("Target.detachFromTarget", { sessionId: sid }, 2000).catch(() => {});
-      }
-    }
-  }
-
-  async function sanitizeWorkerBoundsBeforeClose(windowId, mode) {
-    if (mode !== "minimized-worker" || !windowId) return;
-    const win = await callUpstreamInternal("Browser.getWindowBounds", { windowId }, 2000).catch(() => null);
-    if (!isWorkerRestoredBoundsAbnormal(win?.bounds)) return;
-    await callUpstreamInternal(
-      "Browser.setWindowBounds",
-      { windowId, bounds: { ...HEALTHY_WORKER_NORMAL_BOUNDS, windowState: "normal" } },
-      2000
-    ).catch(() => {});
-    await callUpstreamInternal(
-      "Browser.setWindowBounds",
-      { windowId, bounds: { windowState: "minimized" } },
-      2000
-    ).catch(() => {});
-  }
-
-  async function shouldRescueUserWindow(bounds, targetId, { parkedBounds = null, hasOpener = false } = {}) {
-    if (parkedBounds && isWindowCascadedNearGhost(bounds, parkedBounds)) return true;
-    if (!mightNeedScreenBoundsCheck(bounds)) return false;
-    const screenWorkArea = await getTargetScreenWorkAreaInternal(targetId);
-    return isUserWindowBoundsAbnormal(bounds, { parkedBounds, screenWorkArea, hasOpener });
-  }
-
-  async function inspectPageTargetForGuard(targetInfo, { allowRecheck = true } = {}) {
-    if (!windowGuardEnabled || !upstream || upstream.readyState !== 1) return;
-    if (!targetInfo || targetInfo.type !== "page" || !targetInfo.targetId) return;
-    const saved = await readWorkerStateForGuard();
-    const tid = targetInfo.targetId;
-    if (saved && isKnownWorkerTarget(saved, targetInfo)) return;
-
-    const win = await callUpstreamInternal("Browser.getWindowForTarget", { targetId: tid }).catch(() => null);
-    if (!win?.windowId) return;
-
-    const hasTrackedWorker = Boolean(
-      saved && saved.windowId && (saved.mode === "ghost-worker" || saved.mode === "minimized-worker")
-    );
-
-    // Guard 1A: universal rescue for user windows spawned clipped off-edge, tiny in bottom-right corner,
-    // or cascaded from a legacy ghost-worker (even after reboot when no active worker window exists yet)
-    if (!hasTrackedWorker || win.windowId !== saved.windowId) {
-      hadNormalUserWindow = true;
-      const isNewWindow = !seenUserWindowIds.has(win.windowId);
-      seenUserWindowIds.add(win.windowId);
-      if (!rescuedWindowIds.has(win.windowId)) {
-        const parkedBounds = saved?.mode === "ghost-worker" ? saved.parkedBounds || null : null;
-        const hasOpener = Boolean(targetInfo.openerId);
-        if (await shouldRescueUserWindow(win.bounds, tid, { parkedBounds, hasOpener })) {
-          await rescueCascadedWindowById(win.windowId, tid);
-          return;
-        }
-        if (isNewWindow && allowRecheck) {
-          scheduleGuardTimer(async () => {
-            if (rescuedWindowIds.has(win.windowId)) return;
-            const latestSaved = await readWorkerStateForGuard();
-            const latestParked = latestSaved?.mode === "ghost-worker" ? latestSaved.parkedBounds || null : null;
-            const latestWin = await callUpstreamInternal("Browser.getWindowBounds", { windowId: win.windowId }).catch(() => null);
-            if (await shouldRescueUserWindow(latestWin?.bounds, tid, { parkedBounds: latestParked, hasOpener })) {
-              await rescueCascadedWindowById(win.windowId, tid);
-            }
-          }, 180);
-        }
-      }
+  function observeWindow(saved, { windowId, bounds, targetId, openerId }) {
+    if (!windowId) return;
+    if (windowId === saved?.windowId) {
+      if (!isRegisteredWorkerTarget(saved, targetId)) untrackedWorkerTabIds.add(targetId);
       return;
     }
-
-    // Guard 1B: user-opened new-tab or external website trapped inside worker window because no normal window was open
-    if (isStrayUserUrlInWorker(targetInfo.url) && !rescuingTargetIds.has(tid)) {
-      rescuingTargetIds.add(tid);
-      try {
-        const created = await callUpstreamInternal("Target.createTarget", {
-          url: targetInfo.url,
-          newWindow: true,
-          left: RESCUED_WINDOW_NORMAL_BOUNDS.left,
-          top: RESCUED_WINDOW_NORMAL_BOUNDS.top,
-          width: RESCUED_WINDOW_NORMAL_BOUNDS.width,
-          height: RESCUED_WINDOW_NORMAL_BOUNDS.height,
-        });
-        if (created?.targetId) {
-          const newWin = await callUpstreamInternal("Browser.getWindowForTarget", { targetId: created.targetId }).catch(() => null);
-          if (newWin?.windowId && newWin.windowId !== saved.windowId) {
-            hadNormalUserWindow = true;
-            seenUserWindowIds.add(newWin.windowId);
-            rescuedWindowIds.add(newWin.windowId);
-            await callUpstreamInternal("Browser.setWindowBounds", {
-              windowId: newWin.windowId,
-              bounds: RESCUED_WINDOW_NORMAL_BOUNDS,
-            }).catch(() => {});
-            await callUpstreamInternal("Browser.setWindowBounds", {
-              windowId: newWin.windowId,
-              bounds: { windowState: "maximized" },
-            }).catch(() => {});
-            await callUpstreamInternal("Target.activateTarget", { targetId: created.targetId }).catch(() => {});
-            await callUpstreamInternal("Target.closeTarget", { targetId: tid }).catch(() => {});
-            rescuedUserTabs++;
-          }
-        }
-      } finally {
-        rescuingTargetIds.delete(tid);
-      }
+    hadNormalUserWindow = true;
+    seenUserWindowIds.add(windowId);
+    if (isUserWindowBoundsAbnormal(bounds, {
+      parkedBounds: saved?.mode === "ghost-worker" ? saved.parkedBounds : null,
+      hasOpener: Boolean(openerId),
+    })) {
+      abnormalUserWindowIds.add(windowId);
     }
   }
 
-  async function scanExistingWindowsForGuard() {
-    if (!windowGuardEnabled || !upstream || upstream.readyState !== 1) return;
-    const saved = await readWorkerStateForGuard();
-    const res = await callUpstreamInternal("Target.getTargets").catch(() => null);
-    const pages = (res?.targetInfos || []).filter((t) => t.type === "page");
-    const workerStillAlive = Boolean(saved && pages.some((p) => isKnownWorkerTarget(saved, p)));
-    if (saved && !workerStillAlive) {
-      await fsp.rm(workerStateFile, { force: true }).catch(() => {});
-    }
-    const activeWorkerWinId = workerStillAlive ? saved?.windowId || null : null;
-    const parkedBounds = saved?.mode === "ghost-worker" ? saved.parkedBounds || null : null;
-    for (const p of pages) {
-      const win = await callUpstreamInternal("Browser.getWindowForTarget", { targetId: p.targetId }).catch(() => null);
-      if (win?.windowId && (!activeWorkerWinId || win.windowId !== activeWorkerWinId)) {
-        hadNormalUserWindow = true;
-        seenUserWindowIds.add(win.windowId);
-        if (
-          !rescuedWindowIds.has(win.windowId) &&
-          (await shouldRescueUserWindow(win.bounds, p.targetId, {
-            parkedBounds,
-            hasOpener: Boolean(p.openerId),
-          }))
-        ) {
-          await rescueCascadedWindowById(win.windowId, p.targetId);
-        }
-      }
-    }
+  async function inspectPageTargetForGuard(page) {
+    const ws = upstream;
+    if (!guardConnected(ws) || !page.targetId) return;
+    const worker = await readWorkerStateForGuard(upstreamBrowserKey);
+    if (!guardConnected(ws)) return;
+    const win = await callUpstreamInternal("Browser.getWindowForTarget", { targetId: page.targetId });
+    if (guardConnected(ws) && win?.windowId) observeWindow(worker?.saved, { ...page, ...win });
   }
 
-  async function isWorkerTabBusyInternal(targetId) {
-    let sid = null;
+  async function listWindowPages(ws) {
+    if (!guardConnected(ws)) return null;
+    const response = await callUpstreamInternal("Target.getTargets");
+    if (!Array.isArray(response?.targetInfos)) return null;
+    const pages = [];
+    for (const target of response.targetInfos) {
+      if (!target?.type || typeof target.targetId !== "string" || !target.targetId || !guardConnected(ws)) return null;
+      if (target.type !== "page") continue;
+      const win = await callUpstreamInternal("Browser.getWindowForTarget", { targetId: target.targetId });
+      if (!Number.isInteger(win?.windowId)) return null;
+      pages.push({ ...target, windowId: win.windowId, bounds: win.bounds });
+    }
+    return guardConnected(ws) ? pages : null;
+  }
+
+  // null means ownership is uncertain. An empty array means every registered target is gone.
+  function ownedWorkerPages(saved, pages) {
+    const owned = [];
+    for (const page of pages) {
+      const registered = isRegisteredWorkerTarget(saved, page.targetId);
+      if (page.windowId !== saved.windowId) {
+        if (registered) return null;
+        continue;
+      }
+      if (!registered || page.attached) return null;
+      if (page.targetId === saved.anchorTargetId) {
+        if (page.url !== (saved.anchorUrl || "about:blank#gwb-anchor")) return null;
+        const hidden = saved.mode === "minimized-worker"
+          ? page.bounds?.windowState === "minimized"
+          : page.bounds && isGhostBoundsSafe(page.bounds, { parkedBounds: saved.parkedBounds });
+        if (!hidden) return null;
+      } else {
+        const site = new URL(page.url);
+        if (site.protocol !== "https:" || isStrayUserUrlInWorker(page.url)) return null;
+        const tab = Object.values(saved.tabs || {}).find((info) => info?.targetId === page.targetId);
+        if (tab?.url && new URL(tab.url).origin !== site.origin) return null;
+      }
+      owned.push(page);
+    }
+    if (owned.length && !owned.some((p) => p.targetId === saved.anchorTargetId)) return null;
+    return owned;
+  }
+
+  async function workerTabIsIdle(ws, targetId) {
+    const attached = await callUpstreamInternal("Target.attachToTarget", { targetId, flatten: true }, 3000);
+    const sid = attached?.sessionId;
+    if (!sid || !guardConnected(ws) || sessionSubscribers.has(sid)) return false;
     try {
-      const attached = await callUpstreamInternal("Target.attachToTarget", { targetId, flatten: true }, 3000);
-      sid = attached?.sessionId || null;
-      if (!sid) return false;
       const ev = await callUpstreamInternal(
         "Runtime.evaluate",
         { expression: WORKER_BUSY_CHECK_EXPR, returnByValue: true, awaitPromise: false },
         2500,
         sid
       );
-      return Boolean(ev?.result?.value);
-    } catch {
-      return false;
+      return !ev?.exceptionDetails && ev?.result?.value === false;
     } finally {
-      if (sid && (sessionSubscribers.get(sid)?.size || 0) === 0) {
-        callUpstreamInternal("Target.detachFromTarget", { sessionId: sid }, 2000).catch(() => {});
+      if (guardConnected(ws) && !sessionSubscribers.has(sid)) {
+        await callUpstreamInternal("Target.detachFromTarget", { sessionId: sid }, 2000);
       }
     }
   }
 
-  async function maybeReapOrphanIdleWorker() {
-    if (!windowGuardEnabled || !hadNormalUserWindow || orphanCheckInFlight || !upstream || upstream.readyState !== 1) return;
-    orphanCheckInFlight = true;
-    try {
-      const saved = await readWorkerStateForGuard();
-      if (!saved || !saved.windowId || (saved.mode !== "ghost-worker" && saved.mode !== "minimized-worker")) return;
-      if (sessionSubscribers.size > 0) return;
-      const lock = await readLockStatus("chrome-bridge").catch(() => ({ locked: false }));
-      if (lock?.locked && lock.alive !== false) return;
+  function reapReason(worker, pages, owned, allowReap) {
+    if (owned.length !== 1 || emptyWorker?.raw !== worker.raw) emptyWorker = null;
+    if (owned.length === 0) return "stale";
+    if (!allowReap) return null;
+    const now = Date.now();
+    if (hadNormalUserWindow && owned.length === pages.length) {
+      const recentlyUsed = Object.values(worker.saved.tabs || {}).some(
+        (tab) => now - Number(tab?.lastUsedAt || 0) < orphanRecentUseCooldownMs
+      );
+      return recentlyUsed ? null : "orphan";
+    }
+    if (owned.length !== 1 || !(idleWorkerWindowCloseMs > 0)) return null;
+    emptyWorker ??= { raw: worker.raw, since: now };
+    return now - emptyWorker.since >= idleWorkerWindowCloseMs ? "empty" : null;
+  }
 
-      const res = await callUpstreamInternal("Target.getTargets").catch(() => null);
-      const pages = (res?.targetInfos || []).filter((t) => t.type === "page");
-      const workerPages = [];
-      let otherUserWindows = 0;
-      for (const p of pages) {
-        const win = await callUpstreamInternal("Browser.getWindowForTarget", { targetId: p.targetId }).catch(() => null);
-        if (!win?.windowId) continue;
-        if (win.windowId === saved.windowId) workerPages.push(p);
-        else otherUserWindows++;
-      }
-      if (otherUserWindows > 0) {
-        hadNormalUserWindow = true;
-        return;
-      }
-      if (workerPages.length === 0) return;
-      if (!workerPages.some((p) => isKnownWorkerTarget(saved, p))) return;
+  async function reapWorker(ws, worker, owned, reason, served) {
+    const { saved, file, raw } = worker;
+    const expected = new Map(owned.map((page) => [page.targetId, page.url]));
+    const canReap = () =>
+      guardConnected(ws) && totalClientsServed === served && clients.size === 0 && sessionSubscribers.size === 0;
 
-      const now = Date.now();
-      if (orphanRecentUseCooldownMs > 0) {
-        for (const info of Object.values(saved.tabs || {})) {
-          const lastUsed = Number(info?.lastUsedAt || 0);
-          if (lastUsed > 0 && now - lastUsed < orphanRecentUseCooldownMs) return;
-        }
+    async function stillOwned() {
+      if (!canReap()) return false;
+      const pages = await listWindowPages(ws);
+      if (!pages || (reason === "orphan" && pages.length !== expected.size)) return false;
+      const current = ownedWorkerPages(saved, pages);
+      if (!current || current.length !== expected.size || current.some((p) => expected.get(p.targetId) !== p.url)) {
+        return false;
+      }
+      return (await fsp.readFile(file, "utf8")) === raw && canReap();
+    }
+
+    const registeredIds = new Set([saved.anchorTargetId, saved.targetId, saved.defaultTargetId]);
+    for (const tab of Object.values(saved.tabs || {})) {
+      registeredIds.add(typeof tab === "string" ? tab : tab?.targetId);
+    }
+    for (const id of registeredIds) {
+      if (id && (await isTabLeased(id))) return;
+    }
+    if (!(await stillOwned())) return;
+    if (reason !== "stale") {
+      const tasks = owned.filter((p) => p.targetId !== saved.anchorTargetId);
+      for (const page of tasks) {
+        if (!canReap() || !(await workerTabIsIdle(ws, page.targetId))) return;
       }
 
-      for (const p of workerPages) {
-        if (p.targetId === saved.anchorTargetId || String(p.url || "").startsWith("about:blank")) continue;
-        if (await isWorkerTabBusyInternal(p.targetId)) return;
+      // Keep the anchor and registration until every task close is acknowledged and confirmed.
+      const closeOrder = [...tasks.map((p) => p.targetId), saved.anchorTargetId];
+      for (const targetId of closeOrder) {
+        if ((await isTabLeased(targetId)) || !(await stillOwned())) return;
+        const result = await callUpstreamInternal("Target.closeTarget", { targetId }, 3000);
+        if (result?.success !== true) return;
+        expected.delete(targetId);
       }
+      if (!(await stillOwned())) return;
+    }
 
-      // Re-check right before closing so a newly-opened user window or client session is never raced
-      if (sessionSubscribers.size > 0) return;
-      await sanitizeWorkerBoundsBeforeClose(saved.windowId, saved.mode);
-      for (const p of workerPages) {
-        await callUpstreamInternal("Target.closeTarget", { targetId: p.targetId }, 3000).catch(() => {});
-      }
-      await fsp.rm(workerStateFile, { force: true }).catch(() => {});
+    await clearWorkerState(file);
+    emptyWorker = null;
+    if (reason === "orphan") {
       hadNormalUserWindow = false;
       reapedOrphanWorkers++;
-    } finally {
-      orphanCheckInFlight = false;
+    } else if (reason === "empty") {
+      reapedEmptyIdleWorkers++;
     }
   }
 
-  async function maybeReapEmptyIdleWorker() {
-    if (
-      !windowGuardEnabled ||
-      !(idleWorkerWindowCloseMs > 0) ||
-      emptyWorkerCheckInFlight ||
-      !upstream ||
-      upstream.readyState !== 1
-    ) {
-      return;
-    }
-    emptyWorkerCheckInFlight = true;
+  async function scanExistingWindowsForGuard({ allowReap = false } = {}) {
+    const ws = upstream;
+    if (!windowGuardEnabled || scanningUpstream === ws || !guardConnected(ws)) return;
+    scanningUpstream = ws;
+    const served = totalClientsServed;
     try {
-      const saved = await readWorkerStateForGuard();
-      if (!saved || !saved.windowId || !saved.anchorTargetId || (saved.mode !== "ghost-worker" && saved.mode !== "minimized-worker")) {
-        workerEmptySince = null;
+      const worker = await readWorkerStateForGuard(upstreamBrowserKey);
+      const pages = await listWindowPages(ws);
+      if (pages) {
+        seenUserWindowIds.clear();
+        abnormalUserWindowIds.clear();
+        untrackedWorkerTabIds.clear();
+        for (const page of pages) observeWindow(worker?.saved, page);
+      }
+      const owned = worker && pages && ownedWorkerPages(worker.saved, pages);
+      if (!owned || clients.size || sessionSubscribers.size || totalClientsServed !== served) {
+        emptyWorker = null;
         return;
       }
-      if (sessionSubscribers.size > 0) {
-        workerEmptySince = null;
-        return;
-      }
-      const lock = await readLockStatus("chrome-bridge").catch(() => ({ locked: false }));
-      if (lock?.locked && lock.alive !== false) {
-        workerEmptySince = null;
-        return;
-      }
-      const res = await callUpstreamInternal("Target.getTargets").catch(() => null);
-      const pages = (res?.targetInfos || []).filter((t) => t.type === "page");
-      const workerPages = [];
-      for (const p of pages) {
-        const win = await callUpstreamInternal("Browser.getWindowForTarget", { targetId: p.targetId }).catch(() => null);
-        if (win?.windowId === saved.windowId) workerPages.push(p);
-      }
-      if (workerPages.length === 0) {
-        workerEmptySince = null;
-        return;
-      }
-      const hasTaskTab = workerPages.some(
-        (p) => p.targetId !== saved.anchorTargetId && !String(p.url || "").startsWith("about:blank#gwb-anchor")
-      );
-      if (hasTaskTab) {
-        workerEmptySince = null;
-        return;
-      }
-      const now = Date.now();
-      if (!workerEmptySince) {
-        workerEmptySince = now;
-        return;
-      }
-      if (now - workerEmptySince < idleWorkerWindowCloseMs) return;
-      if (sessionSubscribers.size > 0) return;
-      await sanitizeWorkerBoundsBeforeClose(saved.windowId, saved.mode);
-      for (const p of workerPages) {
-        await callUpstreamInternal("Target.closeTarget", { targetId: p.targetId }, 3000).catch(() => {});
-      }
-      await fsp.rm(workerStateFile, { force: true }).catch(() => {});
-      workerEmptySince = null;
-      reapedEmptyIdleWorkers++;
+      const reason = reapReason(worker, pages, owned, allowReap);
+      if (!reason) return;
+
+      // Use the drivers' lock order, deferring cleanup while any lock is held by another process.
+      const meta = { surface: "daemon", action: "reap-worker" };
+      const noWait = { waitTimeoutMs: 0 };
+      const reap = () => reapWorker(ws, worker, owned, reason, served);
+      const withLeases = () => withBridgeLock("tab-leases", meta, reap, noWait);
+      const withWorker = () => withBridgeLock(workerLockName(worker.browserKey, "worker"), meta, withLeases, noWait);
+      await withBridgeLock("chrome-bridge", meta, withWorker, noWait);
+    } catch {
+      // A failed query, lease check or close leaves the registration intact for a later scan.
+      emptyWorker = null;
     } finally {
-      emptyWorkerCheckInFlight = false;
+      guardScans++;
+      if (scanningUpstream === ws) scanningUpstream = null;
     }
   }
 
@@ -631,7 +522,7 @@ export async function createDaemonServer({
     if (orphanCheckTimer) clearTimeout(orphanCheckTimer);
     orphanCheckTimer = setTimeout(() => {
       orphanCheckTimer = null;
-      maybeReapOrphanIdleWorker().catch(() => {});
+      scanExistingWindowsForGuard({ allowReap: true }).catch(() => {});
     }, Math.max(50, orphanGraceMs));
     if (typeof orphanCheckTimer.unref === "function") orphanCheckTimer.unref();
   }
@@ -669,6 +560,7 @@ export async function createDaemonServer({
       startedAt,
       upstreamConnected: Boolean(upstream && upstream.readyState === 1),
       upstreamWsUrl: redactWsUrl(upstreamWsUrl),
+      browserKey: upstreamBrowserKey,
       upstreamConnectCount,
       clientCount: clients.size,
       activeSessions: sessionSubscribers.size,
@@ -677,10 +569,15 @@ export async function createDaemonServer({
       lastConnectError,
       lastConnectFailedAt,
       stateFile,
+      spawnMode: process.argv.includes("--wmi-detached") ? "wmi" : "direct",
       windowGuard: {
         enabled: windowGuardEnabled,
-        rescuedUserWindows,
-        rescuedUserTabs,
+        scans: guardScans,
+        observedUserWindows: seenUserWindowIds.size,
+        abnormalUserWindows: abnormalUserWindowIds.size,
+        untrackedWorkerTabs: untrackedWorkerTabIds.size,
+        rescuedUserWindows: 0,
+        rescuedUserTabs: 0,
         reapedOrphanWorkers,
         reapedEmptyIdleWorkers,
       },
@@ -689,12 +586,17 @@ export async function createDaemonServer({
 
   function handleUpstreamClosed(reason = "Upstream Chrome CDP closed") {
     upstream = null;
-    clearGuardTimers();
+    upstreamWsUrl = null;
+    upstreamBrowserKey = null;
+    heartbeatMisses = 0;
+    heartbeatInFlight = false;
+    if (orphanCheckTimer) clearTimeout(orphanCheckTimer);
+    orphanCheckTimer = null;
     seenUserWindowIds.clear();
-    rescuedWindowIds.clear();
-    rescuingTargetIds.clear();
+    abnormalUserWindowIds.clear();
+    untrackedWorkerTabIds.clear();
     hadNormalUserWindow = false;
-    workerEmptySince = null;
+    emptyWorker = null;
     for (const [uid, entry] of inflight.entries()) {
       inflight.delete(uid);
       if (entry.timer) clearTimeout(entry.timer);
@@ -737,6 +639,7 @@ export async function createDaemonServer({
       return;
     }
     if (!msg || typeof msg !== "object") return;
+    heartbeatMisses = 0;
 
     if (msg.id !== undefined && inflight.has(msg.id)) {
       const entry = inflight.get(msg.id);
@@ -779,11 +682,13 @@ export async function createDaemonServer({
         }
       }
       if (windowGuardEnabled && !msg.sessionId) {
-        if (msg.method === "Target.targetCreated" && msg.params?.targetInfo?.type === "page") {
-          inspectPageTargetForGuard(msg.params.targetInfo, { allowRecheck: true }).catch(() => {});
-        } else if (msg.method === "Target.targetInfoChanged" && msg.params?.targetInfo?.type === "page") {
-          inspectPageTargetForGuard(msg.params.targetInfo, { allowRecheck: false }).catch(() => {});
+        if (
+          (msg.method === "Target.targetCreated" || msg.method === "Target.targetInfoChanged") &&
+          msg.params?.targetInfo?.type === "page"
+        ) {
+          inspectPageTargetForGuard(msg.params.targetInfo).catch(() => {});
         } else if (msg.method === "Target.targetDestroyed" && msg.params?.targetId) {
+          untrackedWorkerTabIds.delete(msg.params.targetId);
           scheduleOrphanWorkerCheck();
         }
       }
@@ -799,6 +704,7 @@ export async function createDaemonServer({
       } else {
         const isDiscoveryChatter = msg.method === "Target.targetCreated" || msg.method === "Target.targetInfoChanged";
         for (const c of clients) {
+          if (c.browserKey && c.browserKey !== upstreamBrowserKey) continue;
           if (c.authed && !c.closed && (!isDiscoveryChatter || c.wantsTargetDiscovery)) {
             writeLine(c.socket, { type: "cdp", payload: msg });
           }
@@ -807,7 +713,7 @@ export async function createDaemonServer({
     }
   }
 
-  async function ensureUpstream() {
+  async function ensureUpstream({ forceCheck = false } = {}) {
     if (closing) {
       const err = new Error("CDP daemon is shutting down");
       err.code = "DAEMON_CLOSING";
@@ -815,11 +721,13 @@ export async function createDaemonServer({
     }
     if (upstream && upstream.readyState === 1) {
       const now = Date.now();
-      if (now - lastWsUrlCheckAt < WS_URL_CHECK_THROTTLE_MS) {
+      if (!forceCheck && now - lastWsUrlCheckAt < WS_URL_CHECK_THROTTLE_MS) {
         return upstream;
       }
       lastWsUrlCheckAt = now;
+      const current = upstream;
       const latestUrl = await resolveWsUrl();
+      if (upstream !== current) return ensureUpstream();
       if (!latestUrl || latestUrl === upstreamWsUrl) {
         return upstream;
       }
@@ -837,11 +745,14 @@ export async function createDaemonServer({
         const opened = await openUpstream(connectTimeoutMs);
         const ws = opened?.ws || opened;
         upstreamWsUrl = opened?.wsUrl || (await resolveWsUrl()) || "mock://upstream";
+        upstreamBrowserKey = browserInstanceKey(upstreamWsUrl);
         upstream = ws;
         upstreamConnectCount++;
         lastConnectError = null;
         lastConnectFailedAt = null;
-        ws.addEventListener("message", (ev) => onUpstreamMessage(ev.data));
+        ws.addEventListener("message", (ev) => {
+          if (upstream === ws) onUpstreamMessage(ev.data);
+        });
         ws.addEventListener("close", () => {
           if (upstream === ws) {
             handleUpstreamClosed("Upstream Chrome CDP closed");
@@ -861,6 +772,15 @@ export async function createDaemonServer({
       }
     })();
     return upstreamConnecting;
+  }
+
+  function bindClientUpstream(client, ws) {
+    if (client.closed || ws !== upstream || !upstreamBrowserKey || (client.browserKey && client.browserKey !== upstreamBrowserKey)) {
+      const err = new Error("Chrome browser instance changed. Reconnect the CDP client.");
+      err.code = "CDP_CLOSED";
+      throw err;
+    }
+    client.browserKey = upstreamBrowserKey;
   }
 
   function cleanupClient(client) {
@@ -892,7 +812,7 @@ export async function createDaemonServer({
 
   const server = net.createServer((socket) => {
     socket.setNoDelay(true);
-    const client = { socket, authed: false, closed: false, wantsTargetDiscovery: false, sessions: new Set() };
+    const client = { socket, browserKey: null, authed: false, closed: false, wantsTargetDiscovery: false, sessions: new Set() };
     clients.add(client);
     totalClientsServed++;
 
@@ -909,6 +829,7 @@ export async function createDaemonServer({
 
     async function handleMessage(msg) {
       if (!msg || typeof msg !== "object") return;
+    heartbeatMisses = 0;
       if (!client.authed) {
         clearTimeout(authTimer);
         if (msg.type === "auth" && safeTokenEqual(msg.token, token)) {
@@ -935,7 +856,10 @@ export async function createDaemonServer({
       }
       if (msg.type === "ensure") {
         try {
-          await ensureUpstream();
+          const forceCheck = Boolean(
+            msg.expectedBrowserKey && upstreamBrowserKey && msg.expectedBrowserKey !== upstreamBrowserKey
+          );
+          bindClientUpstream(client, await ensureUpstream({ forceCheck }));
           writeLine(socket, { type: "ensure_ok", id: msg.id, status: getStatus() });
         } catch (err) {
           writeLine(socket, {
@@ -955,7 +879,7 @@ export async function createDaemonServer({
       if (msg.type === "cdp" && msg.payload && typeof msg.payload === "object") {
         const p = msg.payload;
         try {
-          await ensureUpstream();
+          bindClientUpstream(client, await ensureUpstream());
         } catch (err) {
           if (p.id !== undefined) {
             writeLine(socket, {
@@ -970,6 +894,7 @@ export async function createDaemonServer({
               },
             });
           }
+          if (err?.code === "CDP_CLOSED") socket.end();
           return;
         }
 
@@ -1046,29 +971,45 @@ export async function createDaemonServer({
   });
 
   let heartbeatTimer = null;
+  const maxHeartbeatMisses = Math.max(1, Number(heartbeatMaxMisses) || 10);
+  const effectiveHeartbeatTimeoutMs = Math.max(20, Number(heartbeatTimeoutMs) || 30000);
   if (heartbeatMs > 0) {
     heartbeatTimer = setInterval(() => {
       if (!upstream || upstream.readyState !== 1) return;
+      if (heartbeatInFlight) return;
+      heartbeatInFlight = true;
+      const probeWs = upstream;
       const uid = seq++;
       const timer = setTimeout(() => {
-        if (inflight.delete(uid) && upstream) {
+        heartbeatInFlight = false;
+        if (!inflight.delete(uid)) return;
+        if (upstream !== probeWs || !upstream) return;
+        heartbeatMisses++;
+        if (heartbeatMisses >= maxHeartbeatMisses) {
           const old = upstream;
           upstream = null;
           try { old.close(); } catch {}
-          handleUpstreamClosed("Upstream Chrome CDP heartbeat timeout");
+          handleUpstreamClosed(`Upstream Chrome CDP heartbeat timeout (${heartbeatMisses} consecutive misses)`);
         }
-      }, 8000);
+      }, effectiveHeartbeatTimeoutMs);
       if (typeof timer.unref === "function") timer.unref();
       inflight.set(uid, {
-        internalResolve: () => {},
-        internalReject: () => {},
+        internalResolve: () => {
+          heartbeatInFlight = false;
+          heartbeatMisses = 0;
+        },
+        internalReject: () => {
+          heartbeatInFlight = false;
+        },
         timer,
       });
-      sendUpstreamRaw({ id: uid, method: "Browser.getVersion", params: {} });
+      if (!sendUpstreamRaw({ id: uid, method: "Browser.getVersion", params: {} })) {
+        clearTimeout(timer);
+        inflight.delete(uid);
+        heartbeatInFlight = false;
+      }
       if (windowGuardEnabled) {
-        scanExistingWindowsForGuard().catch(() => {});
-        maybeReapOrphanIdleWorker().catch(() => {});
-        maybeReapEmptyIdleWorker().catch(() => {});
+        scanExistingWindowsForGuard({ allowReap: true }).catch(() => {});
       }
     }, heartbeatMs);
     if (typeof heartbeatTimer.unref === "function") heartbeatTimer.unref();
@@ -1110,7 +1051,7 @@ export async function createDaemonServer({
   });
 
   if (stateFile) {
-    await writeDaemonStateAtomic(stateFile, {
+    await writeStateAtomic(stateFile, {
       version: DAEMON_VERSION,
       codeFingerprint: LOCAL_CODE_FINGERPRINT,
       pid: process.pid,
@@ -1216,13 +1157,85 @@ export async function stopDaemon({ stateFile } = {}) {
   }
 }
 
+function isDaemonProtocolCompatible(status) {
+  return Boolean(status && Object.prototype.hasOwnProperty.call(status, "browserKey"));
+}
+
 function isDaemonUpToDate(status) {
-  if (!status || status.version !== DAEMON_VERSION) return false;
+  if (!isDaemonProtocolCompatible(status)) return false;
+  if (status.version !== DAEMON_VERSION) return false;
   if (status.codeFingerprint && status.codeFingerprint !== LOCAL_CODE_FINGERPRINT) return false;
   return true;
 }
 
-export async function ensureDaemonRunning({ stateFile, waitTimeoutMs = 15000, autoUpgrade = true } = {}) {
+export function shouldDeferDaemonUpgrade(status, { hasActiveLeases = false, forceUpgrade = false } = {}) {
+  if (forceUpgrade) return false;
+  if (!isDaemonProtocolCompatible(status)) return false;
+  if (Number(status?.clientCount || 0) > 1) return true;
+  if (hasActiveLeases) return true;
+  // Never silently kill a daemon holding a live authorized Chrome 144+ upstream WebSocket;
+  // doing so forces a fresh "Allow remote debugging?" modal popup and steals user focus.
+  if (status?.upstreamConnected) return true;
+  return false;
+}
+
+function quoteWinCmdArg(arg) {
+  const s = String(arg ?? "");
+  if (s.length > 0 && !/[\s"&|<>^()]/.test(s)) return s;
+  return `"${s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
+}
+
+export function buildWindowsWmiSpawnCommand(nodeExecPath, daemonArgs) {
+  return [nodeExecPath, ...daemonArgs].map(quoteWinCmdArg).join(" ");
+}
+
+function spawnDaemonDetached({ scriptPath, resolvedStateFile, env = process.env, platform = process.platform }) {
+  const daemonArgs = [scriptPath, "--serve", "--state-file", resolvedStateFile];
+  if (env.GWB_DEVTOOLS_PORT_FILE) {
+    daemonArgs.push("--devtools-port-file", env.GWB_DEVTOOLS_PORT_FILE);
+  }
+  const canUseWmi =
+    platform === "win32" &&
+    !env.GWB_CHROME_WS_URL &&
+    !env.GWB_HOME &&
+    env.GWB_DAEMON_SPAWN_MODE !== "direct";
+
+  if (canUseWmi) {
+    try {
+      const wmiArgs = [...daemonArgs, "--wmi-detached"];
+      const cmdLine = buildWindowsWmiSpawnCommand(process.execPath, wmiArgs);
+      // Use UTF-16LE Base64 -EncodedCommand so Chinese/Unicode paths and spaces survive intact
+      // and WmiPrvSE.exe launches the daemon OUTSIDE any caller Windows Job Object (KILL_ON_JOB_CLOSE).
+      const cmdB64 = Buffer.from(cmdLine, "utf8").toString("base64");
+      const psScript = [
+        `$cmd = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${cmdB64}'))`,
+        `$startup = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0 } -ClientOnly`,
+        `$res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmd; ProcessStartupInformation = $startup }`,
+        `if ($res.ReturnValue -ne 0 -or -not $res.ProcessId) { exit 2 }`,
+      ].join("\n");
+      const encoded = Buffer.from(psScript, "utf16le").toString("base64");
+      execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded], {
+        timeout: 6000,
+        windowsHide: true,
+        stdio: "ignore",
+      });
+      return { via: "wmi" };
+    } catch {
+      // Fall through to standard detached spawn if WMI/CIM is unavailable
+    }
+  }
+
+  const child = spawn(process.execPath, daemonArgs, {
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true,
+    env: { ...env, GWB_DAEMON_STATE_FILE: resolvedStateFile },
+  });
+  child.unref();
+  return { via: "direct" };
+}
+
+export async function ensureDaemonRunning({ stateFile, waitTimeoutMs = 15000, autoUpgrade = true, forceUpgrade = false } = {}) {
   const resolved = getDaemonStateFile(stateFile);
   const fast = await readDaemonState(resolved);
   if (fast) {
@@ -1232,8 +1245,8 @@ export async function ensureDaemonRunning({ stateFile, waitTimeoutMs = 15000, au
         if (!autoUpgrade || isDaemonUpToDate(pong.status)) {
           return { info: fast, status: pong.status, started: false };
         }
-        // Never kick other active MCP/gwb-wait clients mid-flight; defer hot-restart until idle (clientCount <= 1 means only our ping probe).
-        if (Number(pong.status?.clientCount || 0) > 1) {
+        const leasesActive = await hasActiveTabLeases();
+        if (shouldDeferDaemonUpgrade(pong.status, { hasActiveLeases: leasesActive, forceUpgrade })) {
           return { info: fast, status: { ...pong.status, upgradePending: true }, started: false, upgradePending: true };
         }
       }
@@ -1253,7 +1266,8 @@ export async function ensureDaemonRunning({ stateFile, waitTimeoutMs = 15000, au
           if (!autoUpgrade || isDaemonUpToDate(pong.status)) {
             return { info: again, status: pong.status, started: false };
           }
-          if (Number(pong.status?.clientCount || 0) > 1) {
+          const leasesActive = await hasActiveTabLeases();
+          if (shouldDeferDaemonUpgrade(pong.status, { hasActiveLeases: leasesActive, forceUpgrade })) {
             return { info: again, status: { ...pong.status, upgradePending: true }, started: false, upgradePending: true };
           }
           needsRestart = true;
@@ -1269,13 +1283,7 @@ export async function ensureDaemonRunning({ stateFile, waitTimeoutMs = 15000, au
     }
 
     const scriptPath = fileURLToPath(import.meta.url);
-    const child = spawn(process.execPath, [scriptPath, "--serve"], {
-      detached: true,
-      stdio: "ignore",
-      windowsHide: true,
-      env: { ...process.env, GWB_DAEMON_STATE_FILE: resolved },
-    });
-    child.unref();
+    spawnDaemonDetached({ scriptPath, resolvedStateFile: resolved });
 
     const deadline = Date.now() + waitTimeoutMs;
     while (Date.now() < deadline) {
@@ -1307,6 +1315,7 @@ export async function connectDaemonTransport({
   connectTimeoutMs = 90000,
   ensureUpstream = true,
   tokenOverride = null,
+  expectedBrowserKey = null,
 } = {}) {
   const { info, started } = await ensureDaemonRunning({ stateFile: getDaemonStateFile(stateFile) });
   const authToken = tokenOverride ?? info.token;
@@ -1405,7 +1414,11 @@ export async function connectDaemonTransport({
           }
           if (msg.type === "auth_ok") {
             if (ensureUpstream) {
-              writeLine(socket, { type: "ensure", id: 1 });
+              writeLine(socket, {
+                type: "ensure",
+                id: 1,
+                ...(expectedBrowserKey ? { expectedBrowserKey } : {}),
+              });
             } else {
               ready = true;
               settled = true;
@@ -1432,6 +1445,7 @@ export async function connectDaemonTransport({
               daemonPid: info.pid,
               daemonPort: info.port,
               wsUrl: msg.status?.upstreamWsUrl || null,
+              browserKey: msg.status?.browserKey || null,
               upstreamConnectCount: msg.status?.upstreamConnectCount ?? null,
             };
             resolve(adapter);
@@ -1480,7 +1494,13 @@ const isMain = (() => {
   }
 })();
 if (isMain && process.argv.includes("--serve")) {
-  const stateFile = getDaemonStateFile();
+  const cliArgValue = (flag) => {
+    const idx = process.argv.indexOf(flag);
+    return idx >= 0 && idx + 1 < process.argv.length ? process.argv[idx + 1] : null;
+  };
+  const cliDevtoolsPortFile = cliArgValue("--devtools-port-file");
+  if (cliDevtoolsPortFile) process.env.GWB_DEVTOOLS_PORT_FILE = cliDevtoolsPortFile;
+  const stateFile = getDaemonStateFile(cliArgValue("--state-file"));
   createDaemonServer({ stateFile })
     .then((d) => {
       const exitClean = async () => {

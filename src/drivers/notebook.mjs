@@ -1,7 +1,8 @@
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { BridgeError, CdpClient } from "../lib/cdp.mjs";
+import { BridgeError } from "../lib/cdp.mjs";
+import { withWorkerTask } from "../lib/worker-task.mjs";
 import { computeRemainingWaitMs, MODEL_PATTERNS, normalizeGeminiModel, submitPromptOnly, waitForPromptResult } from "./gemini-web.mjs";
 import { randomJitterMs, sleep, withBridgeLock } from "../lib/lock.mjs";
 import { getSession, recordSurfaceAction, upsertSession } from "../lib/state.mjs";
@@ -21,7 +22,7 @@ export const STUDIO_ARTIFACT_TYPES = {
   quiz: { dataType: "quiz", labels: ["测验", "Quiz"] },
 };
 
-async function attachOrOpenNotebook(cdp, { notebookUrl, sessionKey }) {
+async function attachOrOpenNotebook(cdp, openTab, { notebookUrl, sessionKey }) {
   const saved = sessionKey ? await getSession(sessionKey) : null;
   let targetUrl = notebookUrl || saved?.url || null;
   if (!targetUrl) {
@@ -31,7 +32,7 @@ async function attachOrOpenNotebook(cdp, { notebookUrl, sessionKey }) {
     if (openNb) targetUrl = openNb.url;
   }
   const openUrl = targetUrl || NOTEBOOK_BASE;
-  const worker = await cdp.openWorkerTab(openUrl, {
+  const worker = await openTab(openUrl, {
     reuseIfUrlStartsWith: targetUrl ? targetUrl.split("?")[0] : null,
   });
   const { targetId, sessionId } = worker;
@@ -56,9 +57,8 @@ async function attachOrOpenNotebook(cdp, { notebookUrl, sessionKey }) {
 
 export async function inspectNotebook({ notebookUrl = null, sessionKey = null } = {}) {
   return withBridgeLock("chrome-bridge", { surface: "notebook", action: "inspect" }, async () => {
-    const cdp = await CdpClient.acquire();
-    try {
-      const { sessionId } = await attachOrOpenNotebook(cdp, { notebookUrl, sessionKey });
+    return withWorkerTask("notebook", async (cdp, openTab) => {
+      const { sessionId } = await attachOrOpenNotebook(cdp, openTab, { notebookUrl, sessionKey });
       const info = await cdp.evalJs(
         sessionId,
         `(() => {
@@ -96,9 +96,7 @@ export async function inspectNotebook({ notebookUrl = null, sessionKey = null } 
         });
       }
       return { ok: true, ...info };
-    } finally {
-      await cdp.release();
-    }
+    });
   });
 }
 
@@ -107,9 +105,8 @@ export async function uploadNotebookSources({ notebookUrl = null, sessionKey = n
     throw new BridgeError("INVALID_ARGUMENT", "At least one file path is required");
   }
   return withBridgeLock("chrome-bridge", { surface: "notebook", action: "upload" }, async () => {
-    const cdp = await CdpClient.acquire();
-    try {
-      const { sessionId } = await attachOrOpenNotebook(cdp, { notebookUrl, sessionKey });
+    return withWorkerTask("notebook", async (cdp, openTab) => {
+      const { sessionId } = await attachOrOpenNotebook(cdp, openTab, { notebookUrl, sessionKey });
 
       // Ensure source file input is present (Notebook mounts hidden-file-input inside source picker)
       const hasInput = await cdp.evalJs(sessionId, `!!document.querySelector('input.hidden-file-input[type="file"], input[type="file"]')`);
@@ -127,7 +124,7 @@ export async function uploadNotebookSources({ notebookUrl = null, sessionKey = n
       const up = await cdp.uploadFiles(sessionId, files, [
         'input.hidden-file-input[type="file"]',
         'input[type="file"]',
-      ]);
+      ], { expectedOrigin: new URL(NOTEBOOK_BASE).origin });
 
       await cdp.evalJs(sessionId, `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
       const base = path.basename(files[0]).slice(0, 20);
@@ -145,18 +142,15 @@ export async function uploadNotebookSources({ notebookUrl = null, sessionKey = n
         await upsertSession(sessionKey, { surface: "notebook", url, artifacts: up.files });
       }
       return { ok: true, url, uploaded: up };
-    } finally {
-      await cdp.release();
-    }
+    });
   });
 }
 
 export async function setNotebookInstructions({ notebookUrl = null, sessionKey = null, instructions }) {
   if (!instructions) throw new BridgeError("INVALID_ARGUMENT", "instructions text is required");
   return withBridgeLock("chrome-bridge", { surface: "notebook", action: "set-instructions" }, async () => {
-    const cdp = await CdpClient.acquire();
-    try {
-      const { sessionId } = await attachOrOpenNotebook(cdp, { notebookUrl, sessionKey });
+    return withWorkerTask("notebook", async (cdp, openTab) => {
+      const { sessionId } = await attachOrOpenNotebook(cdp, openTab, { notebookUrl, sessionKey });
       const res = await cdp.evalJs(
         sessionId,
         `(async () => {
@@ -191,9 +185,7 @@ export async function setNotebookInstructions({ notebookUrl = null, sessionKey =
         })()`
       );
       return res;
-    } finally {
-      await cdp.release();
-    }
+    });
   });
 }
 
@@ -211,12 +203,11 @@ export async function askNotebook({
   if (!prompt || !String(prompt).trim()) {
     throw new BridgeError("INVALID_ARGUMENT", "prompt is required");
   }
-  const cdp = await CdpClient.acquire();
-  try {
+  return withWorkerTask("notebook", async (cdp, openTab) => {
     let sessionId = null;
     let beforeCount = 0;
     await withBridgeLock("chrome-bridge", { surface: "notebook", action: "ask-submit" }, async () => {
-      const attached = await attachOrOpenNotebook(cdp, { notebookUrl, sessionKey });
+      const attached = await attachOrOpenNotebook(cdp, openTab, { notebookUrl, sessionKey });
       sessionId = attached.sessionId;
 
       // Select requested model/thinking in Notebook's embedded Gemini chat pane (skip model switch on "auto")
@@ -315,9 +306,7 @@ export async function askNotebook({
       ok: res.status === "completed" || res.status === "submitted",
       ...res,
     };
-  } finally {
-    await cdp.release();
-  }
+  });
 }
 
 function resolveNotebookIdFromInput(notebookUrl, saved) {
@@ -328,7 +317,7 @@ function resolveNotebookIdFromInput(notebookUrl, saved) {
   return fromSavedUrl ? String(fromSavedUrl).match(/\/notebook\/([^/?#]+)/i)?.[1] || null : null;
 }
 
-async function attachOrOpenStudio(cdp, { notebookUrl = null, sessionKey = null } = {}) {
+async function attachOrOpenStudio(cdp, openTab, { notebookUrl = null, sessionKey = null } = {}) {
   const saved = sessionKey ? await getSession(sessionKey) : null;
   let nbId = resolveNotebookIdFromInput(notebookUrl, saved);
   if (!nbId) {
@@ -347,8 +336,7 @@ async function attachOrOpenStudio(cdp, { notebookUrl = null, sessionKey = null }
     (p) => /(?:notebook|notebooklm)\.google\.com\/notebook\//i.test(p.url || "") && p.url.includes(`/notebook/${nbId}`)
   );
   const studioUrl = existingStudio?.url ? existingStudio.url.split("?")[0] : `${NOTEBOOK_STUDIO_BASE}/${nbId}`;
-  const worker = await cdp.openWorkerTab(studioUrl, {
-    tabKey: `studio:${nbId}`,
+  const worker = await openTab(studioUrl, {
     reuseIfUrlStartsWith: studioUrl,
   });
   const { targetId, sessionId } = worker;
@@ -418,9 +406,8 @@ async function readStudioSnapshot(cdp, sessionId) {
 
 export async function inspectNotebookStudio({ notebookUrl = null, sessionKey = null } = {}) {
   return withBridgeLock("chrome-bridge", { surface: "notebook", action: "studio-inspect" }, async () => {
-    const cdp = await CdpClient.acquire();
-    try {
-      const { notebookId, sessionId } = await attachOrOpenStudio(cdp, { notebookUrl, sessionKey });
+    return withWorkerTask("studio", async (cdp, openTab) => {
+      const { notebookId, sessionId } = await attachOrOpenStudio(cdp, openTab, { notebookUrl, sessionKey });
       const snap = await readStudioSnapshot(cdp, sessionId);
       if (sessionKey) {
         await upsertSession(sessionKey, {
@@ -431,9 +418,7 @@ export async function inspectNotebookStudio({ notebookUrl = null, sessionKey = n
         });
       }
       return { ok: true, notebookId, typeKeys: Object.keys(STUDIO_ARTIFACT_TYPES), ...snap };
-    } finally {
-      await cdp.release();
-    }
+    });
   });
 }
 
@@ -453,15 +438,14 @@ export async function generateNotebookStudioArtifacts({
     }
   }
 
-  const cdp = await CdpClient.acquire();
-  try {
+  return withWorkerTask("studio", async (cdp, openTab) => {
     let notebookId = null;
     let sessionId = null;
     let before = null;
     const triggered = [];
 
     await withBridgeLock("chrome-bridge", { surface: "notebook", action: "studio-generate-submit" }, async () => {
-      const opened = await attachOrOpenStudio(cdp, { notebookUrl, sessionKey });
+      const opened = await attachOrOpenStudio(cdp, openTab, { notebookUrl, sessionKey });
       notebookId = opened.notebookId;
       sessionId = opened.sessionId;
       before = await readStudioSnapshot(cdp, sessionId);
@@ -529,9 +513,7 @@ export async function generateNotebookStudioArtifacts({
       }
     }
     return { ok: triggered.some((t) => t.ok), notebookId, url: after.url, triggered, artifacts: after.artifacts };
-  } finally {
-    await cdp.release();
-  }
+  });
 }
 
 export async function exportNotebookStudioArtifacts({
@@ -542,9 +524,8 @@ export async function exportNotebookStudioArtifacts({
   matchTitle = null,
 } = {}) {
   return withBridgeLock("chrome-bridge", { surface: "notebook", action: "studio-export" }, async () => {
-    const cdp = await CdpClient.acquire();
-    try {
-      const { notebookId, sessionId } = await attachOrOpenStudio(cdp, { notebookUrl, sessionKey });
+    return withWorkerTask("studio", async (cdp, openTab) => {
+      const { notebookId, sessionId } = await attachOrOpenStudio(cdp, openTab, { notebookUrl, sessionKey });
       const snap = await readStudioSnapshot(cdp, sessionId);
       const ready = (snap.artifacts || []).filter((a) => {
         if (a.status !== "ready") return false;
@@ -634,8 +615,6 @@ export async function exportNotebookStudioArtifacts({
       }
 
       return { ok: true, notebookId, outDir: absOut, count: exported.length, exported };
-    } finally {
-      await cdp.release();
-    }
+    });
   });
 }

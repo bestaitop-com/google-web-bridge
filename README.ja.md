@@ -15,9 +15,9 @@
 ## 主な対応機能
 
 1. **Gemini Web（`gemini.google.com/app` および Task モード）**：チャット（`fast` / `thinking` / `pro` / `auto` + 思考レベル `low|medium|high`）、厳格な一時チャット（`--temporary`）、JSONL による最大 6 タブ並列バッチ実行（`gemini_batch`）、Task モード（クラウド Linux サンドボックス＋ネイティブ複数サブエージェント完了待機）、`Deep Research`、`Canvas`、CDP による `.zip`/`.txt` 直接アップロード、エージェント間 `sessionKey` 引き継ぎ。
-2. **Google Drive 往復同期 & 安全なリポジトリ反映**：`repo_pack`（機密除外 `.zip` + モジュール分割 `.txt`）、`gdrive_upload`、`gdrive_list`、`gdrive_pull`、`repo_apply_changes`（デフォルト `dryRun: true` 差分プレビュー、パス/シンボリックリンク逸脱・機密保護、事前バックアップ）。
+2. **Google Drive 往復同期 & 安全なリポジトリ反映**：`repo_pack`（機密除外 `.zip` + モジュール分割 `.txt`）、`gdrive_upload`（`auto: rclone -> gdrive-cli -> web`）、`gdrive_list`、`gdrive_pull`、`repo_apply_changes`（デフォルト `dryRun: true` 差分プレビュー、パス/シンボリックリンク逸脱・機密保護、事前バックアップ）。
 3. **Gemini Notebook & NotebookLM Studio**：ソース確認・アップロード・カスタム指示更新・複数ターン質問に加え、9 種類の Studio 生成物（`audio_overview`、`video_overview`、`slide_deck`、`infographic`、`report`、`mind_map`、`flashcards`、`quiz`、`comic`）の生成とエクスポートに対応。
-4. **Google Flow（`flow.google.com`）**：1K/2K 画像生成（`=s0` 原寸取得・切り抜き前処理対応）、動画生成（デフォルト自動実行 + `maxCredits` 上限；`--dry-run` で見積りのみ可）、`2K`/`4K`/`8K` エクスポート（デフォルト自動許可）、ネイティブ **Remove Background**、11 種類の Quick Flow ツール。
+4. **Google Flow（`flow.google.com`）**：1K/2K 画像生成（`=s0` 原寸取得・切り抜き前処理対応）、動画生成（デフォルト自動実行 + `maxCredits` 上限；`--dry-run` で見積りのみ可）、`2K`/`4K`/`8K` エクスポート（有料アップスケールはデフォルト無効：`allowPaidUpscale: false` / `--allow-paid`）、ネイティブ **Remove Background**、11 種類の Quick Flow ツール。
 5. **Google Flow Music（`flowmusic.app`）**：新しい Producer UI（インラインスタイル/歌詞プロンプト対応、旧 `Compose` フォールバック付き；デフォルト自動実行 + `maxCredits` 上限；`--dry-run` で残高確認可）、`.wav` / `.mp3` / `.m4a` / `Stems` ダウンロード、リアルタイムクレジット残高確認、ワンステップマスタリング。
 6. **任意ローカルメディアスクリプト（`scripts/`）**：OpenCV 透過切り抜き（`prep_standee_cutout.py`）および `-15 LUFS / -1.0 dBTP` BGM マスタリング（`master_flowmusic_bgm.py`）。
 

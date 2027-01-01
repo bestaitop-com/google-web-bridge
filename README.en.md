@@ -12,20 +12,22 @@ Zero-new-profile local **MCP Server (33 tools) + CLI (`gwb`) + CDP Multiplexer D
 
 > **One-prompt setup:** Paste **[`SETUP_WITH_AI.en.md`](./SETUP_WITH_AI.en.md)** (or Chinese **[`SETUP_WITH_AI.md`](./SETUP_WITH_AI.md)**) into your coding agent to inspect, install, and run a clean smoke test automatically. If it helps, consider leaving a ⭐ Star!
 
-## What's New in v1.2.5
+## What's New in v1.3.0
 
-- **Main-window tab pooling (`main-tabs`) + optional zero-network [`GWB` auto-tab-group extension](./extensions/gwb-tab-group/)**: Single-window, zero-flash operation that collapses GWB tabs into a leftmost grey **`GWB`** group, re-collapses on tab switch, and disables Memory Saver discarding (`autoDiscardable: false`).
-- **Global cross-chat concurrency guard**: Counts active Task + Deep Research tabs across all conversations (warns at `3`, blocks at `4`, fail-closed on CDP timeout; override with `--allow-over-concurrency`).
-- **Drive & reliability hardening**: `gdrive_upload` uploads directly into `folderUrl` when `folderPath` is omitted (no nested `ai-collab/`), enforces a `125s` sync budget before MCP's 180s timeout, retries file chooser, and verifies exact matches; fixes CDP detach leaks and adds DR chart/hard stall timers (`25m`/`45m`), secondary cancel confirm, `already_started` guard, refusal/error detection, and `gwb sessions --prune-bare`.
+- **Detached Windows daemon & hot-upgrade guard**: Launches `gwb daemon` via WMI on Windows to escape ephemeral shell Job Objects (`KILL_ON_JOB_CLOSE`) and stop repeated Chrome 144+ reconnect prompts; `shouldDeferDaemonUpgrade` refuses to tear down a live upstream WS / active leases / multi-client daemon mid-flight; adds `GWB_HOME` runtime isolation.
+- **Per-operation tab leases & upload safety suite**: Adds `src/lib/tab-lease.mjs` (`tab-leases.json`) and `src/lib/worker-task.mjs` (`withWorkerTask` + same-frame/same-origin `setChooserFiles` checks), plus a dedicated `test/drivers.test.mjs` concurrency/security suite.
+- **Built-in `rclone` Drive channel, silent downloads & profile pinning**: Adds `src/drivers/rclone-gdrive.mjs` (`gdrive_upload` `channel: auto|rclone|cli|web`, falling back `rclone -> gdrive-cli -> web` with secret-file blocking on every channel), `chromeProfile` `browserContextId` pinning (fail-closed, masked email hints on error), and configurable `silentDownload`.
+- **Split state locks & cold session archiving**: Splits `state-sessions`, `state-pacing`, and `state-config` locks with compact atomic writes and automatic archiving of sessions older than 7 days to `sessions_archive.jsonl`; adds `helium` alias, `--keep-tab`, `--close-tab`, `--auto-confirm-dr`, `flow-image --model`, and safer `allowPaidUpscale: false` default on `flow_export_asset`.
+- **`gwb-tab-group` extension `v1.0.5`**: Diff-based `tabGroups.update/move` eliminates `onUpdated` feedback loops that interrupted tab dragging, with clean handling for Chrome Saved Tab Groups `GWB` pills.
 
 ## Core Capabilities (33 MCP Tools)
 
 | Area | Highlights |
 | :--- | :--- |
 | **Gemini Web** | Chat (`fast` / `thinking` / `pro` / `auto` + `low\|medium\|high`), strict Temporary Chat (`--temporary`), `gemini_batch` parallel JSONL runner, cloud **Task sandbox** (waits through native multi-subagents), **Deep Research**, `Canvas`, direct `.zip`/`.txt` uploads, `sessionKey` cross-agent handoff |
-| **Google Drive Loop** | `repo_pack` (`git ls-files` + `.gitignore`, secret filename/content blocking, `2 MB` default `.zip` cap), `gdrive_upload` (prefers Antigravity's `gdrive` CLI with Drive Web fallback), `gdrive_list`, `gdrive_pull`, `repo_apply_changes` (`dryRun: true` default + pre-write backup + traversal guards) |
+| **Google Drive Loop** | `repo_pack` (`git ls-files` + `.gitignore`, secret filename/content blocking, `2 MB` default `.zip` cap), `gdrive_upload` (`auto\|rclone\|cli\|web`, defaulting to `rclone -> gdrive-cli -> web`), `gdrive_list`, `gdrive_pull`, `repo_apply_changes` (`dryRun: true` default + pre-write backup + traversal guards) |
 | **NotebookLM & Studio** | Inspect/upload sources, set custom instructions, multi-turn Q&A, trigger & export 9 Studio artifact types (audio/video overview, slides, infographic, report, mind map, flashcards, quiz, comic) |
-| **Google Flow** | 1K/2K image gen (`=s0` full-res), video gen (auto-executes within `maxCredits`; `--dry-run` quotes only), `2K`/`4K`/`8K` export, native background removal & 11 Quick Flow tools |
+| **Google Flow** | 1K/2K image gen (`=s0` full-res, optional `--model`), video gen (auto-executes within `maxCredits`; `--dry-run` quotes only), `2K`/`4K`/`8K` export (`allowPaidUpscale: false` default blocks paid upscales), native background removal & 11 Quick Flow tools |
 | **Google Flow Music** | Producer UI (inline style/lyrics + legacy `Compose` fallback; auto-executes within `maxCredits`; `--dry-run` checks credits), lossless `.wav`/`.mp3`/`.m4a`/`Stems` downloads |
 | **Skill & Media Helpers** | Bundled [`skills/google-web-bridge/SKILL.md`](./skills/google-web-bridge/SKILL.md) for clean MCP + CLI routing; optional `scripts/` for OpenCV cutout & `-15 LUFS` audio mastering |
 
@@ -75,8 +77,8 @@ Defaults to unattended automation (`GWB_AUTO_APPROVE_TASK=1`; auto-approves Task
 - **Background tab isolation (`windowMode`)**:
   - `worker` (default): Dedicated minimized window `GWB Worker (Background AI)`; auto-closes when empty/idle for 15 min; `windowGuard` rescues abnormally tiny/off-screen user windows (`gwb worker-rescue`).
   - `main` (recommended single-window mode): `gwb config set windowMode main` (also update `GWB_WINDOW_MODE` in MCP `env` if set) enables pooled background tabs (`about:blank#gwb-idle`), zero flashes; optionally load [`extensions/gwb-tab-group/`](./extensions/gwb-tab-group/) at `chrome://extensions` to collapse them into a leftmost **`GWB`** tab group.
-- **Windows caveat**: Some agent shells kill child processes on exit (`KILL_ON_JOB_CLOSE`). For a persistent daemon, run `gwb daemon start` once from a normal terminal.
-- **Drive upload tip**: Antigravity users can enable the official `gdrive` plugin for faster CLI uploads; use **`rclone`** (own OAuth Client ID) for multi-hundred-MB to multi-GB archives.
+- **Windows note**: Starting in `v1.3.0`, `gwb daemon` launches via WMI to escape ephemeral shell Job Objects (`KILL_ON_JOB_CLOSE`, skipped when `GWB_HOME` is overridden for tests), avoiding repeat Chrome 144+ reconnect popups. You can still run `gwb daemon start` from a regular terminal if preferred.
+- **Drive upload tip**: Built-in `rclone` support (uses `gdrive:` or `GWB_RCLONE_REMOTE`); `auto` falls back **`rclone -> gdrive-cli -> web`**. For multi-hundred-MB to multi-GB archives, configure `rclone` with your own OAuth Client ID.
 
 ## Silent Self-Healing & Recovery
 
@@ -131,7 +133,7 @@ GWB_PERSIST_CDP = "1"
 
 ## Model Aliases & Subscription Tiers
 
-Prefer cross-tier aliases (`auto` / `fast` / `thinking` / `pro`); legacy preview names (`hydrogen` / `neon` / `carbon`) stay supported. The picker matches EN/ZH menus and skips `Thinking level` and `Upgrade` rows:
+Prefer cross-tier aliases (`auto` / `fast` / `thinking` / `pro`); legacy preview names (`hydrogen` / `helium` / `neon` / `carbon`) stay supported. The picker matches EN/ZH menus and skips `Thinking level` and `Upgrade` rows:
 
 | Param | Alias | Typical Menu Labels | Free | Pro | Ultra |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -163,9 +165,9 @@ gwb config set windowMode main          # Single-window background tab pool
 gwb worker-prune --idle-min 30 --dry-run
 gwb sessions --prune-bare --execute     # Remove legacy bare /app entries
 
-# Pack & Drive upload (direct upload into folderUrl when folderPath is omitted)
+# Pack & Drive upload (direct upload into folderUrl when folderPath is omitted; auto: rclone -> cli -> web)
 gwb pack --repo ./my-repo --format both --out ./bundle
-gwb drive-upload --file ./bundle/my-repo.zip --folder-url "https://drive.google.com/drive/folders/<id>"
+gwb drive-upload --file ./bundle/my-repo.zip --folder-url "https://drive.google.com/drive/folders/<id>" --channel auto
 
 # Gemini Task + zero-token background wait + auto-download generated .zip
 gwb gemini --mode task --model pro --session my-audit --file ./bundle/my-repo.zip --no-wait --prompt-file ./prompt.txt
@@ -200,8 +202,12 @@ gwb music-generate --prompt "Warm minimalist documentary cello and piano, 92 BPM
 | `GWB_UPLOAD_TIMEOUT_MS` | `180000` | Gemini Web attachment upload timeout (ms) |
 | `GWB_NEW_CHAT_PACING_MS` | `50000` | Minimum interval between new chats (ms) |
 | `GWB_PYTHON_BIN` | `python`/`python3` | Python executable for optional media scripts |
+| `GWB_HOME` | `~/.google-web-bridge` | Override runtime state directory (e.g., isolated tests) |
+| `GWB_CHROME_PROFILE` | Unset | Pin Chrome profile dir/name/email (`off`/`none` disables) |
+| `GWB_SILENT_DOWNLOAD` | `1` | Silent attachment downloads incl. JSON (`0` uses standard browser downloads) |
+| `GWB_RCLONE_REMOTE` | `gdrive:` | Preferred `rclone` Drive remote name |
 
-*Shared config keys in `~/.google-web-bridge/config.json` via `gwb config set <key> <val>`: `orchestrationMode`, `maxPoolTabs`, `idleTabTtlMs`, `taskConcurrencyWarnAt`, `maxConcurrentTasks`, `autoOutThresholdChars`, etc.*
+*Shared config keys in `~/.google-web-bridge/config.json` via `gwb config set <key> <val>`: `chromeProfile`, `silentDownload`, `orchestrationMode`, `maxPoolTabs`, `idleTabTtlMs`, `taskConcurrencyWarnAt`, `maxConcurrentTasks`, `autoOutThresholdChars`, etc.*
 
 ## Upgrade, Uninstall & Honest Risk Boundary
 

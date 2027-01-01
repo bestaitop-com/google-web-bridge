@@ -1,7 +1,8 @@
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { BridgeError, CdpClient } from "../lib/cdp.mjs";
+import { BridgeError } from "../lib/cdp.mjs";
+import { withWorkerTask } from "../lib/worker-task.mjs";
 import { randomJitterMs, sleep, withBridgeLock } from "../lib/lock.mjs";
 import { runAudioMaster } from "../lib/media.mjs";
 import { resolveInsideDir, sanitizeFileStem } from "../lib/safe-path.mjs";
@@ -63,7 +64,7 @@ export function buildProducerInstruction(
   return parts.join("\n\n");
 }
 
-async function attachOrOpenFlowMusic(cdp, { targetUrl = null, wantComposer = false } = {}) {
+async function attachOrOpenFlowMusic(cdp, openTab, { targetUrl = null, wantComposer = false } = {}) {
   let openUrl = targetUrl;
   let reusePrefix = null;
   if (!openUrl) {
@@ -80,7 +81,7 @@ async function attachOrOpenFlowMusic(cdp, { targetUrl = null, wantComposer = fal
   } else {
     reusePrefix = openUrl.split("?")[0];
   }
-  const { targetId, sessionId } = await cdp.openWorkerTab(openUrl, {
+  const { targetId, sessionId } = await openTab(openUrl, {
     reuseIfUrlStartsWith: reusePrefix,
   });
 
@@ -173,15 +174,12 @@ async function readFlowMusicCreditsInTab(cdp, sessionId) {
 
 export async function getFlowMusicCredits() {
   return withBridgeLock("chrome-bridge", { surface: "flowmusic", action: "credits" }, async () => {
-    const cdp = await CdpClient.acquire();
-    try {
-      const { sessionId } = await attachOrOpenFlowMusic(cdp);
+    return withWorkerTask("flowmusic", async (cdp, openTab) => {
+      const { sessionId } = await attachOrOpenFlowMusic(cdp, openTab);
       const credits = await readFlowMusicCreditsInTab(cdp, sessionId);
       const url = await cdp.evalJs(sessionId, `location.href`);
       return { ok: true, credits, url };
-    } finally {
-      await cdp.release();
-    }
+    });
   });
 }
 
@@ -309,19 +307,6 @@ async function fetchValidatedFlowMusicClip(initialUrl, timeoutMs = 120000) {
 
 async function downloadClipM4aFallback(cdp, sessionId, outDir, filename) {
   const safeStem = sanitizeFileStem(filename, "flowmusic_track", /\.m4a$/i);
-  // Ensure player loads the clip URL into performance resource timeline
-  await cdp.evalJs(
-    sessionId,
-    `(async () => {
-      const playBtn = [...document.querySelectorAll('button')].find((b) => /^Play /.test(b.getAttribute('aria-label') || ''));
-      if (playBtn) {
-        playBtn.click();
-        await new Promise((r) => setTimeout(r, 1200));
-        const pauseBtn = [...document.querySelectorAll('button')].find((b) => /^Pause /.test(b.getAttribute('aria-label') || ''));
-        pauseBtn?.click();
-      }
-    })()`
-  );
   const clipUrl = await cdp.evalJs(
     sessionId,
     `(() => {
@@ -329,8 +314,7 @@ async function downloadClipM4aFallback(cdp, sessionId, outDir, filename) {
       const id = m ? m[1] : null;
       const clipRe = /^https:\\/\\/media\\.flowmusic\\.app\\/clips\\/[A-Za-z0-9._\\/-]+\\.m4a(?:\\?[^#\\s]*)?$/i;
       const entries = performance.getEntriesByType('resource').map((r) => r.name);
-      const hit = entries.find((u) => clipRe.test(u) && (!id || u.includes(id)))
-        || entries.find((u) => clipRe.test(u));
+      const hit = id && entries.find((u) => clipRe.test(u) && u.includes(id));
       if (hit) return hit;
       return id ? ('https://media.flowmusic.app/clips/' + id + '.m4a') : null;
     })()`
@@ -351,6 +335,21 @@ async function downloadClipM4aFallback(cdp, sessionId, outDir, filename) {
   return { path: dest, filename: path.basename(dest), bytes: st.size, url: finalUrl, fallback: true };
 }
 
+async function downloadSong(cdp, sessionId, outDir, format, filename, allowClipFallback) {
+  try {
+    return await downloadSongViaMenu(cdp, sessionId, outDir, format);
+  } catch (err) {
+    // Only a missing menu confirms that the download action never fired.
+    if (!allowClipFallback || err.code !== "FLOWMUSIC_DOWNLOAD_MENU_FAILED") throw err;
+    try {
+      const clip = await downloadClipM4aFallback(cdp, sessionId, outDir, filename);
+      return { ...clip, menuError: err.message };
+    } catch {
+      throw err;
+    }
+  }
+}
+
 /**
  * Download lossless WAV, MP3, M4A, or trigger Split Stems on an existing FlowMusic /song/<uuid> page (0 extra credits for downloads!).
  */
@@ -363,9 +362,8 @@ export async function flowMusicDownloadExisting({
 }) {
   const safeCleanBase = filename ? sanitizeFileStem(filename, "flowmusic_track", /\.(wav|m4a|mp3|zip)$/i) : null;
   return withBridgeLock("chrome-bridge", { surface: "flowmusic", action: `download-${format}` }, async () => {
-    const cdp = await CdpClient.acquire();
-    try {
-      const { sessionId } = await attachOrOpenFlowMusic(cdp, { targetUrl: songUrl });
+    return withWorkerTask("flowmusic", async (cdp, openTab) => {
+      const { sessionId } = await attachOrOpenFlowMusic(cdp, openTab, { targetUrl: songUrl });
       const curUrl = await cdp.evalJs(sessionId, `location.href`);
       if (!/\/song\//.test(curUrl)) {
         throw new BridgeError("NOT_ON_SONG_PAGE", `Expected a flowmusic.app/song/<uuid> page, currently on ${curUrl}`);
@@ -413,16 +411,7 @@ export async function flowMusicDownloadExisting({
         if (splitTriggered) await sleep(2000);
       }
 
-      let dl;
-      try {
-        dl = await downloadSongViaMenu(cdp, sessionId, absOutDir, format);
-      } catch (err) {
-        if (format.toLowerCase() === "m4a") {
-          dl = await downloadClipM4aFallback(cdp, sessionId, absOutDir, filename);
-        } else {
-          throw err;
-        }
-      }
+      const dl = await downloadSong(cdp, sessionId, absOutDir, format, filename, format.toLowerCase() === "m4a");
 
       // Optionally rename to caller's preferred filename (strictly confined inside absOutDir)
       if (safeCleanBase && dl?.path) {
@@ -437,9 +426,7 @@ export async function flowMusicDownloadExisting({
       }
 
       return { ok: true, songUrl: curUrl, format, splitTriggered, ...dl };
-    } finally {
-      await cdp.release();
-    }
+    });
   });
 }
 
@@ -467,15 +454,14 @@ export async function flowMusicGenerate({
   }
   const safeBaseSlug = sanitizeFileStem(filename, `flowmusic_${Date.now()}`, /\.(wav|m4a|mp3)$/i);
   if (!dryRun) await waitForSurfacePacing("flowmusic", 8000);
-  const cdp = await CdpClient.acquire();
-  try {
+  return withWorkerTask("flowmusic", async (cdp, openTab) => {
     let sessionId = null;
     let creditsBefore = null;
     let beforeSongs = null;
     let dryRunResult = null;
 
     await withBridgeLock("chrome-bridge", { surface: "flowmusic", action: "generate-submit" }, async () => {
-      const opened = await attachOrOpenFlowMusic(cdp, { targetUrl: FLOWMUSIC_HOME_URL, wantComposer: true });
+      const opened = await attachOrOpenFlowMusic(cdp, openTab, { targetUrl: FLOWMUSIC_HOME_URL, wantComposer: true });
       sessionId = opened.sessionId;
       creditsBefore = await readFlowMusicCreditsInTab(cdp, sessionId);
       if (creditsBefore !== null && creditsBefore < 5) {
@@ -733,28 +719,13 @@ export async function flowMusicGenerate({
 
     const absOutDir = path.resolve(outDir || path.join(os.homedir(), ".google-web-bridge", "outputs", "flowmusic"));
 
-    let dl = null;
-    let lastMenuErr = null;
-    for (let dlAttempt = 0; dlAttempt < 4 && !dl; dlAttempt++) {
-      try {
-        dl = await downloadSongViaMenu(cdp, sessionId, absOutDir, format);
-      } catch (err) {
-        lastMenuErr = err;
-        if (dlAttempt < 3) await sleep(8000);
-      }
-    }
-    if (dl) {
-      const ext = path.extname(dl.path);
-      const desired = resolveInsideDir(absOutDir, `${safeBaseSlug}${ext}`);
-      if (path.resolve(desired) !== path.resolve(dl.path)) {
-        await fsp.rm(desired, { force: true }).catch(() => {});
-        await fsp.rename(dl.path, desired);
-        dl.path = desired;
-        dl.filename = path.basename(desired);
-      }
-    } else {
-      dl = await downloadClipM4aFallback(cdp, sessionId, absOutDir, safeBaseSlug);
-      if (lastMenuErr) dl.menuError = lastMenuErr.message;
+    const dl = await downloadSong(cdp, sessionId, absOutDir, format, safeBaseSlug, true);
+    const desired = resolveInsideDir(absOutDir, `${safeBaseSlug}${path.extname(dl.path)}`);
+    if (path.resolve(desired) !== path.resolve(dl.path)) {
+      await fsp.rm(desired, { force: true }).catch(() => {});
+      await fsp.rename(dl.path, desired);
+      dl.path = desired;
+      dl.filename = path.basename(desired);
     }
 
     const creditsAfter = await readFlowMusicCreditsInTab(cdp, sessionId);
@@ -791,7 +762,5 @@ export async function flowMusicGenerate({
       download: dl,
       master: masterResult,
     };
-  } finally {
-    await cdp.release();
-  }
+  });
 }

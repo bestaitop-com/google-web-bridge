@@ -12,20 +12,22 @@
 
 > **AI 一键安装**：把 **[`SETUP_WITH_AI.md`](./SETUP_WITH_AI.md)** 里的提示词发给你的编程助手即可自动体检、装齐并完成无痕冒烟验收。好用欢迎点 ⭐ Star！
 
-## v1.2.5 最新亮点
+## v1.3.0 最新亮点
 
-- **主窗口后台标签池（`main-tabs`）+ 可选零联网 [`GWB` 自动折叠分组扩展](./extensions/gwb-tab-group/)**：单窗口零闪窗运行，标签自动收进最左侧灰色 **`GWB`** 分组，切走自动重折叠，并关闭内存节省丢弃（`autoDiscardable: false`）。
-- **全局并发保护**：默认统计全部对话中活跃的 Task + Deep Research 标签（`3` 个提醒、`4` 个拦截，CDP 超时按 fail-closed 保护，支持 `--allow-over-concurrency`）。
-- **Drive 与长任务可靠性加固**：`gdrive_upload` 传入 `folderUrl` 且未传 `folderPath` 时直传目标目录（不再嵌套 `ai-collab/`），同步预算 `125s` 防 MCP 180s 超时，文件选择器自动重试并精确校验；修复 CDP detach 泄漏，补齐 DR 图表/硬卡顿超时（`25m`/`45m`）、二次取消确认、`already_started` 防护、拒答/报错识别与 `gwb sessions --prune-bare`。
+- **守护进程脱离终端与热升级保护**：Windows 下默认通过 WMI 独立拉起 `gwb daemon`（避开 `run_command` 等临时终端 Job Object `KILL_ON_JOB_CLOSE` 误杀导致 Chrome 144+ 反复弹窗），新增 `shouldDeferDaemonUpgrade` 在活跃上游 WS / 租约 / 多客户端期间拒绝热升级自杀，并支持 `GWB_HOME` 隔离运行态。
+- **逐操作标签租约与安全上传/测试套件**：新增 `src/lib/tab-lease.mjs`（`tab-leases.json`）与 `src/lib/worker-task.mjs`（`withWorkerTask` + `setChooserFiles` 同帧/同源校验），防止并发任务互抢标签或跨 frame 注入；新增 `test/drivers.test.mjs` 并发与安全单测。
+- **Google Drive `rclone` 通道 + 静默下载 + 多账号隔离**：新增 `src/drivers/rclone-gdrive.mjs`，`gdrive_upload` 支持 `channel: auto|rclone|cli|web`（`auto` 按 `rclone -> gdrive-cli -> web` 自动回退，全通道拦截密钥文件）；新增 `chromeProfile`（精确锁定 `browserContextId` 并 fail-closed，报错邮箱脱敏）与 `silentDownload` 配置。
+- **状态锁拆分与冷会话归档**：`sessions.json` / `pacing.json` / `config.json` 拆分为 `state-sessions` / `state-pacing` / `state-config` 三把独立锁，采用紧凑原子写入并自动将超过 7 天的冷会话归档至 `sessions_archive.jsonl`；新增 `helium` 模型别名、`--keep-tab`、`--close-tab`、`--auto-confirm-dr`、`flow-image --model`，且 `flow_export_asset` 默认拦截付费放大（`allowPaidUpscale: false`）。
+- **`gwb-tab-group` 扩展升至 `v1.0.5`**：改为差异更新避免 `onUpdated` 反馈循环打断标签拖拽，并清理书签栏重复的已保存 `GWB` 胶囊提示。
 
 ## 核心能力（33 个 MCP 工具）
 
 | 能力 | 主要功能 |
 | :--- | :--- |
 | **Gemini Web** | 对话（`fast` / `thinking` / `pro` / `auto` + `low\|medium\|high`）、严格无痕临时对话（`--temporary`）、`gemini_batch` 并发批跑、云端 **Task 沙盒**（自动等原生多 Subagent 汇总）、**Deep Research**、`Canvas`、CDP 直传 `.zip`/`.txt`、`sessionKey` 跨 Agent 接力 |
-| **Google Drive 闭环** | `repo_pack`（Git 仓走 `git ls-files` + `.gitignore`，密钥文件名/内容双层拦截，`.zip` 上限默认 `2 MB`）、`gdrive_upload`（优先 Antigravity 官方 `gdrive` CLI，其余回退网页上传）、`gdrive_list`、`gdrive_pull`、`repo_apply_changes`（默认 `dryRun: true` + 写前备份 + 防越界） |
+| **Google Drive 闭环** | `repo_pack`（Git 仓走 `git ls-files` + `.gitignore`，密钥文件名/内容双层拦截，`.zip` 上限默认 `2 MB`）、`gdrive_upload`（支持 `auto\|rclone\|cli\|web`，默认按 `rclone -> gdrive-cli -> web` 自动回退）、`gdrive_list`、`gdrive_pull`、`repo_apply_changes`（默认 `dryRun: true` + 写前备份 + 防越界） |
 | **NotebookLM & Studio** | 检查/上传资料源、设置自定义指令、多轮问答，触发并导出 9 类 Studio 产物（播客、视频、PPT、信息图、报告、导图、闪卡、测验、漫画） |
-| **Google Flow** | 1K/2K 生图（`=s0` 原图提取）、视频生成（默认自动执行并受 `maxCredits` 保护，`--dry-run` 仅询价）、`2K`/`4K`/`8K` 导出、原生抠图与 11 项快捷工具 |
+| **Google Flow** | 1K/2K 生图（`=s0` 原图提取，支持 `--model`）、视频生成（默认自动执行并受 `maxCredits` 保护，`--dry-run` 仅询价）、`2K`/`4K`/`8K` 导出（默认 `allowPaidUpscale: false` 拦截付费放大）、原生抠图与 11 项快捷工具 |
 | **Google Flow Music** | Producer 新界面（内联风格/歌词 + 旧版 `Compose` 回退；默认执行受 `maxCredits` 保护，`--dry-run` 仅查余额）、无损 `.wav`/`.mp3`/`.m4a`/`Stems` 下载 |
 | **Skill & 本地媒体脚本** | 内置 [`skills/google-web-bridge/SKILL.md`](./skills/google-web-bridge/SKILL.md) 教 AI 正确配合 MCP + CLI；可选 `scripts/` 提供 OpenCV 抠图与 `-15 LUFS` 音频母带 |
 
@@ -75,8 +77,8 @@ gwb doctor --smoke
 - **后台标签隔离（`windowMode`）**：
   - `worker`（默认）：独立最小化窗口 `GWB Worker (Background AI)`，空窗空闲 15 分钟自动关闭；内置 `windowGuard` 自愈异常小窗/屏外窗（可手动 `gwb worker-rescue`）。
   - `main`（推荐单窗口用户）：`gwb config set windowMode main`（若 MCP `env` 显式设了 `GWB_WINDOW_MODE` 需同步修改）启用主窗口后台标签池（空闲回收至 `about:blank#gwb-idle`），零闪窗；按需在 `chrome://extensions` 加载 [`extensions/gwb-tab-group/`](./extensions/gwb-tab-group/) 即可自动收进最左侧折叠 **`GWB`** 分组。
-- **Windows 注意**：部分 Agent 终端退出时会通过 Job Object 终止子进程（`KILL_ON_JOB_CLOSE`）；如需常驻 `gwb daemon`，建议在普通交互终端跑一次 `gwb daemon start`。
-- **Drive 上传建议**：Antigravity 用户启用官方 `gdrive` 插件可走高速 CLI；数百 MB～GB 级大文件建议用 `rclone`（自建 Google Cloud OAuth Client ID）。
+- **Windows 注意**：`v1.3.0` 起已默认通过 WMI 脱离临时终端 Job Object 独立启动 `gwb daemon`（非 `GWB_HOME` 测试隔离场景），大幅减少代理退出导致的误杀与 Chrome 144+ 重复弹窗；如仍需手动托管，可在普通交互终端执行 `gwb daemon start`。
+- **Drive 上传建议**：已内置 `rclone` 通道（默认查找 `gdrive:` 或 `GWB_RCLONE_REMOTE`），`auto` 模式自动按 **`rclone -> gdrive-cli -> web`** 顺序回退；大文件推荐配置 `rclone`（自建 Google Cloud OAuth Client ID）。
 
 ## 静默自愈与异常保护
 
@@ -131,7 +133,7 @@ GWB_PERSIST_CDP = "1"
 
 ## 模型别名与订阅档位
 
-推荐用通用别名（`auto` / `fast` / `thinking` / `pro`），兼容中英文界面与预览代号（`hydrogen` / `neon` / `carbon`），自动跳过 `思考等级` 与 `升级` 菜单项：
+推荐用通用别名（`auto` / `fast` / `thinking` / `pro`），兼容中英文界面与预览代号（`hydrogen` / `helium` / `neon` / `carbon`），自动跳过 `思考等级` 与 `升级` 菜单项：
 
 | 参数 | 兼容别名 | 常见菜单标签 | Free | Pro | Ultra |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -163,9 +165,9 @@ gwb config set windowMode main          # 切到主窗口后台标签池（可�
 gwb worker-prune --idle-min 30 --dry-run
 gwb sessions --prune-bare --execute     # 清理历史遗留的裸 /app 记录
 
-# 安全打包 & Drive 同步（folderUrl 未传 folderPath 时直传目标目录）
+# 安全打包 & Drive 同步（folderUrl 未传 folderPath 时直传目标目录；auto 按 rclone -> cli -> web）
 gwb pack --repo ./my-repo --format both --out ./bundle
-gwb drive-upload --file ./bundle/my-repo.zip --folder-url "https://drive.google.com/drive/folders/<id>"
+gwb drive-upload --file ./bundle/my-repo.zip --folder-url "https://drive.google.com/drive/folders/<id>" --channel auto
 
 # Gemini Task + 零 Token 后台等待 + 自动下载生成的 .zip
 gwb gemini --mode task --model pro --session my-audit --file ./bundle/my-repo.zip --no-wait --prompt-file ./prompt.txt
@@ -200,8 +202,12 @@ gwb music-generate --prompt "Warm minimalist documentary cello and piano, 92 BPM
 | `GWB_UPLOAD_TIMEOUT_MS` | `180000` | Gemini Web 附件上传超时（ms） |
 | `GWB_NEW_CHAT_PACING_MS` | `50000` | 新建会话防风控最小间隔（ms） |
 | `GWB_PYTHON_BIN` | `python`/`python3` | 本地媒体脚本 Python 路径 |
+| `GWB_HOME` | `~/.google-web-bridge` | 覆盖运行态数据目录（便于测试隔离） |
+| `GWB_CHROME_PROFILE` | 未设置 | 锁定 Chrome Profile 目录名/显示名/邮箱（`off`/`none` 禁用） |
+| `GWB_SILENT_DOWNLOAD` | `1` | 无弹窗静默下载附件（支持 `application/json` 等；`0` 回退常规下载） |
+| `GWB_RCLONE_REMOTE` | `gdrive:` | 指定 `rclone` Drive remote 名称 |
 
-*更多共享配置项可通过 `gwb config set <key> <val>` 写入 `~/.google-web-bridge/config.json`（支持 `orchestrationMode`、`maxPoolTabs`、`idleTabTtlMs`、`taskConcurrencyWarnAt`、`maxConcurrentTasks`、`autoOutThresholdChars` 等）。*
+*更多共享配置项可通过 `gwb config set <key> <val>` 写入 `~/.google-web-bridge/config.json`（支持 `chromeProfile`、`silentDownload`、`orchestrationMode`、`maxPoolTabs`、`idleTabTtlMs`、`taskConcurrencyWarnAt`、`maxConcurrentTasks`、`autoOutThresholdChars` 等）。*
 
 ## 升级、卸载与风险边界
 

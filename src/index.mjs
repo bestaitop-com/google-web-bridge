@@ -8,6 +8,7 @@ import { z } from "zod";
 import { flowExportAsset, flowGenerateImage, flowGenerateVideo, flowRemoveBackground, flowRunQuickTool, inspectFlow } from "./drivers/flow.mjs";
 import { flowMusicDownloadExisting, flowMusicGenerate, getFlowMusicCredits } from "./drivers/flowmusic.mjs";
 import { listDriveFolderWeb, pullFromDriveWeb, resolveEffectiveDriveFolderPath, uploadFilesToDriveWeb } from "./drivers/gdrive-web.mjs";
+import { uploadFilesViaRclone } from "./drivers/rclone-gdrive.mjs";
 import { confirmDeepResearchPlan, confirmGeminiTaskCard, downloadGeminiArtifacts, pollGeminiSession, resolveAutoApprove, resolveOrchestrationMode, runGeminiBatch, runGeminiWeb } from "./drivers/gemini-web.mjs";
 import { askNotebook, exportNotebookStudioArtifacts, generateNotebookStudioArtifacts, inspectNotebook, inspectNotebookStudio, setNotebookInstructions, uploadNotebookSources } from "./drivers/notebook.mjs";
 import { applyChangesToRepo } from "./lib/apply.mjs";
@@ -237,7 +238,7 @@ registerSafe(
     files: z.array(z.string().min(1)).min(1),
     folderPath: z.string().optional(),
     folderUrl: z.string().optional(),
-    channel: z.enum(["auto", "web", "cli"]).default("auto"),
+    channel: z.enum(["auto", "rclone", "cli", "web"]).default("auto"),
     timeoutMs: z.number().int().min(10000).max(300000).default(125000),
   },
   async ({ files, folderPath, folderUrl, channel, timeoutMs }) => {
@@ -250,21 +251,50 @@ registerSafe(
       timeoutMs: cap.effectiveArgs.timeoutMs,
       deadlineAtMs: cap.deadlineAtMs,
     };
-    if (channel === "web" || folderUrl) {
+    if (channel === "rclone") {
+      const rcloneRes = await uploadFilesViaRclone(uploadOpts);
+      if (!rcloneRes?.ok) {
+        const err = new Error(rcloneRes?.error || "rclone Drive upload failed");
+        err.code = rcloneRes?.code || "RCLONE_UPLOAD_FAILED";
+        throw err;
+      }
+      return rcloneRes;
+    }
+    if (channel === "web") {
       return uploadFilesToDriveWeb(uploadOpts);
     }
     if (channel === "cli") {
-      return syncPackedFilesToGdrive(files, effectiveFolderPath);
+      return syncPackedFilesToGdrive(files, effectiveFolderPath, {
+        folderUrl,
+        timeoutMs: cap.effectiveArgs.timeoutMs,
+        deadlineAtMs: cap.deadlineAtMs,
+      });
     }
-    const cliRes = await syncPackedFilesToGdrive(files, effectiveFolderPath);
-    if (cliRes?.ok) return { ...cliRes, channel: "gdrive-cli" };
-    if (cliRes?.code === "SECRET_FILE_BLOCKED" || cliRes?.code === "INVALID_ARGUMENT") {
+    const rcloneRes = await uploadFilesViaRclone(uploadOpts);
+    if (rcloneRes?.ok) return rcloneRes;
+    if (
+      rcloneRes?.code === "SECRET_FILE_BLOCKED" ||
+      rcloneRes?.code === "INVALID_ARGUMENT" ||
+      rcloneRes?.code === "FILE_NOT_FOUND"
+    ) {
+      const err = new Error(rcloneRes.error || "Drive upload rejected");
+      err.code = rcloneRes.code;
+      throw err;
+    }
+    const cliDeadline = Math.min(cap.deadlineAtMs, Date.now() + 25000);
+    const cliRes = await syncPackedFilesToGdrive(files, effectiveFolderPath, {
+      folderUrl,
+      timeoutMs: 25000,
+      deadlineAtMs: cliDeadline,
+    });
+    if (cliRes?.ok) return { ...cliRes, channel: "gdrive-cli", rcloneFallbackError: rcloneRes?.error || null };
+    if (cliRes?.code === "SECRET_FILE_BLOCKED" || cliRes?.code === "INVALID_ARGUMENT" || cliRes?.code === "FILE_NOT_FOUND") {
       const err = new Error(cliRes.error || "Drive upload rejected");
       err.code = cliRes.code;
       throw err;
     }
     const webRes = await uploadFilesToDriveWeb(uploadOpts);
-    return { ...webRes, cliFallbackError: cliRes?.error || null };
+    return { ...webRes, rcloneFallbackError: rcloneRes?.error || null, cliFallbackError: cliRes?.error || null };
   }
 );
 
@@ -305,8 +335,8 @@ registerSafe(
 );
 
 // Return a fresh Zod schema per field so zod-to-json-schema emits inline enums rather than `$ref` pointers.
-const GEMINI_MODELS = ["auto", "fast", "thinking", "pro", "hydrogen", "neon", "carbon"];
-const NOTEBOOK_MODELS = ["auto", "fast", "thinking", "pro", "hydrogen", "neon", "carbon"];
+const GEMINI_MODELS = ["auto", "fast", "thinking", "pro", "hydrogen", "helium", "neon", "carbon"];
+const NOTEBOOK_MODELS = ["auto", "fast", "thinking", "pro", "hydrogen", "helium", "neon", "carbon"];
 const geminiModelEnum = () => z.enum(GEMINI_MODELS);
 const notebookModelEnum = () => z.enum(NOTEBOOK_MODELS);
 
@@ -356,7 +386,7 @@ registerSafe(
     outDir: z.string().optional(),
     fileName: z.string().optional().describe("Optional case-insensitive filename substring filter (omit to download all matched cards)."),
     latestTurnOnly: z.boolean().default(false).describe("Restrict downloads to generated file cards in the latest assistant turn."),
-    timeoutMs: z.number().int().min(10000).max(300000).default(120000),
+    timeoutMs: z.number().int().min(10000).max(300000).default(180000),
   },
   async (args) => downloadGeminiArtifacts(args)
 );
@@ -548,6 +578,7 @@ registerSafe(
     sessionKey: z.string().optional(),
     outDir: z.string().optional(),
     filename: z.string().optional(),
+    model: z.string().optional(),
     aspect: z.string().default("16:9"),
     resolution: z.enum(["1K", "2K"]).default("2K"),
     thinking: z.enum(["low", "medium", "high"]).default("medium"),
@@ -590,12 +621,12 @@ registerSafe(
 
 registerSafe(
   "flow_export_asset",
-  "Download an existing Flow asset from its /edit/<id> page at 2K, 4K, or 8K (4K/8K upscales are auto-enabled by default; set allowPaidUpscale=false to disallow).",
+  "Download an existing Flow asset from its /edit/<id> page at 2K, 4K, or 8K (4K/8K upscales are blocked by default; set allowPaidUpscale=true explicitly to proceed).",
   {
     editUrl: z.string().optional(),
     outDir: z.string().optional(),
     quality: z.enum(["2K", "4K", "8K"]).default("2K"),
-    allowPaidUpscale: z.boolean().default(true),
+    allowPaidUpscale: z.boolean().default(false),
   },
   async (args) => flowExportAsset(args)
 );
@@ -617,7 +648,7 @@ registerSafe(
   "flow_quick_tool",
   "Execute any Google Flow Quick Flow tool (remove_background, edit_image, stylize, relight, remove_object, swap_subject, create_poster, create_character, animate_image, extend_video, edit_video) with strict credit budget guards.",
   {
-    tool: z.enum(["remove_background", "edit_image", "stylize", "relight", "remove_object", "swap_subject", "create_poster", "create_character", "animate_image", "extend_video", "edit_video"]),
+    tool: z.enum(["remove_background", "edit_image", "stylize", "relight", "remove_object", "swap_subject", "create_poster", "create_character", "try_on", "animate_image", "extend_video", "edit_video"]),
     image: z.string().optional(),
     refImages: z.array(z.string()).default([]),
     prompt: z.string().default(""),
