@@ -1803,25 +1803,25 @@ test("regression packRepository: git-tracked nested src/data & src/build preserv
   const repoDir = path.join(tmpDir, "repo");
   const outDir = path.join(tmpDir, "out");
   try {
-    await fsp.mkdir(path.join(repoDir, "src", "quantcore", "data"), { recursive: true });
+    await fsp.mkdir(path.join(repoDir, "src", "myapp", "data"), { recursive: true });
     await fsp.mkdir(path.join(repoDir, "src", "pkg", "build"), { recursive: true });
     await fsp.mkdir(path.join(repoDir, "data"), { recursive: true });
     await fsp.writeFile(path.join(repoDir, ".gitignore"), "/data/\n", "utf8");
-    await fsp.writeFile(path.join(repoDir, "src", "quantcore", "data", "loader.py"), "def load(): return 1\n", "utf8");
+    await fsp.writeFile(path.join(repoDir, "src", "myapp", "data", "loader.py"), "def load(): return 1\n", "utf8");
     await fsp.writeFile(path.join(repoDir, "src", "pkg", "build", "helper.py"), "def build(): return 2\n", "utf8");
     await fsp.writeFile(path.join(repoDir, "data", "runtime.csv"), "a,b\n1,2\n", "utf8");
 
     await execFileAsync("git", ["init"], { cwd: repoDir, windowsHide: true });
-    await execFileAsync("git", ["add", ".gitignore", "src/quantcore/data/loader.py", "src/pkg/build/helper.py"], {
+    await execFileAsync("git", ["add", ".gitignore", "src/myapp/data/loader.py", "src/pkg/build/helper.py"], {
       cwd: repoDir,
       windowsHide: true,
     });
 
-    // 1) Git mode preserves tracked src/quantcore/data & src/pkg/build while respecting .gitignore (/data/)
+    // 1) Git mode preserves tracked src/myapp/data & src/pkg/build while respecting .gitignore (/data/)
     const res1 = await packRepository({ repoPath: repoDir, outDir, projectName: "git-test", format: "zip" });
     assert.equal(res1.discoveryMode, "git-gitignore");
     const entries1 = extractZipBuffer(await fsp.readFile(res1.zipPath)).map((e) => e.name);
-    assert.ok(entries1.some((n) => n.endsWith("src/quantcore/data/loader.py")));
+    assert.ok(entries1.some((n) => n.endsWith("src/myapp/data/loader.py")));
     assert.ok(entries1.some((n) => n.endsWith("src/pkg/build/helper.py")));
     assert.ok(!entries1.some((n) => n.includes("/data/runtime.csv")));
 
@@ -1833,8 +1833,8 @@ test("regression packRepository: git-tracked nested src/data & src/build preserv
       format: "zip",
       extraIgnoreDirs: ["data"],
     });
-    assert.ok(res2.skippedFiles.ignoredDirs.includes("src/quantcore/data"));
-    assert.ok(res2.warnings.some((w) => w.includes("src/quantcore/data")));
+    assert.ok(res2.skippedFiles.ignoredDirs.includes("src/myapp/data"));
+    assert.ok(res2.warnings.some((w) => w.includes("src/myapp/data")));
 
     // 3) B2-1: Tiny maxShardBytes must never emit an empty header-only part-1.txt
     const res3 = await packRepository({
@@ -2418,22 +2418,22 @@ test("2026 rate-limit banners, reset-time parser, shared cooldown, wellbeing dia
       querySelectorAll: (sel) =>
         sel === "generated-file"
           ? [
-              mkGenCard("下载“video_pipeline_v3_p0_verified_fixes”", "video_pipeline_v3_p0_verified_fixe", "ZIP", oldTurn),
-              mkGenCard("下载“video_pipeline_v3_p2_verified_fixes”", "video_pipeline_v3_p2_verified_fixe", "ZIP", latestTurn),
+              mkGenCard("下载“sample_pipeline_p0_verified_fixes”", "sample_pipeline_p0_verified_fixe", "ZIP", oldTurn),
+              mkGenCard("下载“sample_pipeline_p2_verified_fixes”", "sample_pipeline_p2_verified_fixe", "ZIP", latestTurn),
             ]
           : [],
     },
     latestTurn
   );
   assert.equal(cards.length, 2);
-  assert.equal(cards[0].name, "video_pipeline_v3_p0_verified_fixes");
+  assert.equal(cards[0].name, "sample_pipeline_p0_verified_fixes");
   assert.equal(cards[0].fileType, "ZIP");
   assert.equal(cards[0].inLatestTurn, false);
-  assert.equal(cards[1].name, "video_pipeline_v3_p2_verified_fixes");
+  assert.equal(cards[1].name, "sample_pipeline_p2_verified_fixes");
   assert.equal(cards[1].inLatestTurn, true);
   assert.equal(
-    buildDownloadCommandHint({ sessionKey: "vp-r2", outDir: "./artifacts" }),
-    'gwb gemini-download --session "vp-r2" --out-dir "./artifacts"'
+    buildDownloadCommandHint({ sessionKey: "demo-r2", outDir: "./artifacts" }),
+    'gwb gemini-download --session "demo-r2" --out-dir "./artifacts"'
   );
 });
 
@@ -3439,11 +3439,11 @@ test("daemon windowGuard observes user windows and reaps only confirmed idle, re
 
 test("Deep Research completion suppresses false plan_ready and active DR is protected from autoStopOnStall", async () => {
   assert.equal(
-    isDeepResearchCompletedText("I've completed your research. Feel free to ask me follow-up questions or request changes.\n\nAI算力电网瓶颈\n12月16日 22:54"),
+    isDeepResearchCompletedText("I've completed your research. Feel free to ask me follow-up questions or request changes.\n\n示例研究主题甲\n12月16日 22:54"),
     true
   );
-  assert.equal(isDeepResearchActiveText("我这就开始。研究完成后，我会告诉你。\n\n日本失去三十年账本实证\n为报告制作图表..."), true);
-  assert.equal(isDeepResearchActiveText("很好。在我进行研究时，你可以随意离开这个对话。\n\nAI时代文凭通胀\n正在研究 651 个网站…"), true);
+  assert.equal(isDeepResearchActiveText("我这就开始。研究完成后，我会告诉你。\n\n示例研究主题乙\n为报告制作图表..."), true);
+  assert.equal(isDeepResearchActiveText("很好。在我进行研究时，你可以随意离开这个对话。\n\n示例研究主题丙\n正在研究 651 个网站…"), true);
   assert.equal(isDeepResearchActiveText("I've completed your research. 正在研究 651 个网站"), false);
 
   // findDeepResearchPlanButtonJsFn must return false once immersive-entry-chip or completion text exists

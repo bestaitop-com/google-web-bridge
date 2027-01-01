@@ -325,7 +325,7 @@ async function collectRepoFiles(
     for (const rawRel of gitListing.files) {
       const rel = rawRel.replace(/\\/g, "/");
       const isTracked = gitListing.trackedSet.has(rawRel);
-      // Git-tracked files (e.g. src/quantcore/data/* or src/pkg/build/*) are NEVER swallowed by DEFAULT_IGNORE_DIRS.
+      // Git-tracked files (e.g. src/myapp/data/* or src/pkg/build/*) are NEVER swallowed by DEFAULT_IGNORE_DIRS.
       // Only untracked files still obey DEFAULT_IGNORE_DIRS (in case node_modules/.venv wasn't gitignored).
       const dirHit = matchIgnoredDirForRelPath(rel, extraMatchers, isTracked ? ALWAYS_IGNORE_TRACKED_DIRS : DEFAULT_IGNORE_DIRS);
       if (dirHit) {
