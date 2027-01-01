@@ -14,10 +14,10 @@ Sync MCP calls hit ~180s client timeouts (bridge caps sync waits at `125s` via `
 | Task | Entry | Notes |
 | :--- | :--- | :--- |
 | Everyday calls (`gemini_web_run` with `wait: false`, `repo_pack`, Drive, Notebook, Flow, Flow Music, cutout/audio) | **MCP (`google-web-bridge`)** | Typed `zod` schemas, persistent CDP (`GWB_PERSIST_CDP=1`), no shell-quoting issues. |
-| Setup, shared config, smoke check | **`gwb doctor [--smoke]` / `gwb config set`** | Persists `devtoolsPortFile`, `windowMode`, `maxConcurrentTasks`, etc. in `~/.google-web-bridge/config.json`. |
-| Daemon lifecycle (esp. Windows main Chrome) | **`gwb daemon status \| start \| stop \| restart`** | Shares one Chrome WebSocket across agents (run from a normal terminal on Windows if agent shells kill children on exit). |
-| Waiting on long Task / DR / Pro High runs (`>2 min`) | **Background CLI: `gwb gemini-wait --session "<k>" --out "<file>" [--download-dir "<dir>"] --notify`** | **0 LLM tokens while waiting.** Adaptive `4s→15s` polling, auto-approve, calm silent reloads, DR Canvas extraction, auto-download `.zip`, auto-spill `>12k` chars, 1 desktop toast, exits to wake the AI. Use `--sessions "k1,k2,..." --wait-mode all\|any --out-dir "<dir>"` for batches. |
-| Download Task `.zip` / generated file cards | **MCP `gemini_web_download` / CLI `gwb gemini-download`** | Per-tab CDP download scoping (never alters personal Chrome downloads). |
+| Setup, shared config, smoke check | **`gwb doctor [--smoke]` / `gwb config set`** | Persists `devtoolsPortFile`, `chromeProfile`, `windowMode`, `silentDownload`, `orchestrationMode`, `maxConcurrentTasks`, etc. in `~/.google-web-bridge/config.json`. |
+| Daemon lifecycle (esp. Windows main Chrome) | **`gwb daemon status \| start \| stop \| restart`** | Shares one Chrome WebSocket across agents (`v1.3.0+` spawns via WMI on Windows to escape shell Job Objects; defers hot-upgrade while active leases exist). |
+| Waiting on long Task / DR / Pro High runs (`>2 min`) | **Background CLI: `gwb gemini-wait --session "<k>" --out "<file>" [--download-dir "<dir>"] [--keep-tab] [--auto-confirm-dr] --notify`** | **0 LLM tokens while waiting.** Adaptive `4s→15s` polling, auto-approve, calm silent reloads, DR Canvas extraction, auto-download `.zip`, auto-spill `>12k` chars, closes pooled tab on complete unless `--keep-tab` is set, 1 desktop toast, exits to wake the AI. Use `--sessions "k1,k2,..." --wait-mode all\|any --out-dir "<dir>"` for batches. |
+| Download Task `.zip` / generated file cards | **MCP `gemini_web_download` / CLI `gwb gemini-download`** | `180s` default timeout; per-tab silent streaming download (`silentDownload: true`, incl. `.zip`/`.json`; never alters personal Chrome downloads; `GWB_SILENT_DOWNLOAD=0` opts out). |
 | Pause stuck/runaway turn | **`gwb gemini-stop --session "<k>" [--close-tab]`** | Clicks visible Stop (handles DR secondary confirm dialog); add `--close-tab` to close its pooled tab. |
 | Cleanup legacy/idle entries | **`gwb worker-prune` / `gwb sessions --prune-bare [--execute]`** | Cleans idle worker tabs or legacy bare `/app` records safely. |
 | Multiline UTF-8/CJK standalone prompts | **`gwb gemini --prompt-file <path>` / `--prompt -`** | Avoids PowerShell/shell quoting bugs; never write throwaway wrapper scripts. |
@@ -84,7 +84,7 @@ Set once in `~/.google-web-bridge/config.json` (`gwb config set orchestrationMod
 
 | Status | Exit | Automatic Handling | Next Step |
 | :--- | :---: | :--- | :--- |
-| `completed` / `deep_research_plan_ready` | `0` | Saved to `--out` (or auto-spilled if `>12,000` chars). | Read `outFile` / `responseText` and continue. |
+| `completed` / `deep_research_plan_ready` | `0` | Saved to `--out` (or auto-spilled if `>12,000` chars); closes pooled tab unless `--keep-tab` is set. | Read `outFile` / `responseText` and continue. |
 | `stalled` | `3` | Early silent reload (`240s` Chat/Task; `600s` active DR/subagents), final reload at `900s` + `60s` check, then auto-Stop. **Active DR protected from auto-Stop**, alerts `drStuck: true` past `25m` chart / `45m` hard stall. | Present `recovery.userChoices` (with `url`, `planStep`). |
 | `page_error` | `4` | Detects banners & standalone error/refusal bubbles (e.g. `Gemini 目前无法回答`), silently clicks Retry once (`maxPageErrorRetries=1`). | Present `recovery.userChoices` (retry heavy Tasks in fresh thread / smaller pack). |
 | `auth_expired` / `blocked_recaptcha` / `rate_limited` / `awaiting_confirmation` | `2` | Immediate pause. Parses `rateLimitResetAt` into `pacing.json` (protects streaming Tasks; supports `--wait-for-reset`). **Never bypass CAPTCHA.** | Ask user to sign in / solve CAPTCHA / resolve card / wait for reset (or `--ignore-cooldown`). |
@@ -93,6 +93,7 @@ Set once in `~/.google-web-bridge/config.json` (`gwb config set orchestrationMod
 
 ## 5. Safety Guardrails
 - Never paste raw tokens/secrets/passwords into prompts (use `repo_pack`).
-- Never bypass `gwb daemon` with ad-hoc raw CDP scripts; never touch personal tabs.
+- Never bypass `gwb daemon` with ad-hoc raw CDP scripts; never touch personal tabs; never force `daemon restart` mid-flight while active `tab-leases.json` tasks are running.
+- On multi-account Chrome browsers, pin `chromeProfile` (`GWB_CHROME_PROFILE`; `off`/`none` disables) so jobs fail closed instead of hitting the wrong profile (error hints mask emails). Use `GWB_HOME` only for isolated tests.
 - `GWB_AUTO_APPROVE_TASK=1` excludes delete-chat dialogs and logs to `~/.google-web-bridge/approvals.jsonl`.
 - If `bridge_status` reports `staleMcpProcess: true`, prompt the user to reload the MCP server.
